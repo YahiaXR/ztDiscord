@@ -1,0 +1,7 @@
+core/*-protocol.*
+*.o
+ztdiscord
+/tmp/*
+*.db
+*.db-wal
+*.db-shm
