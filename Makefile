@@ -15,14 +15,14 @@ SYSROOT_FLAGS =
 WP = $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
 endif
 
-CFLAGS ?= -O2 -g -funwind-tables
+CFLAGS ?= -O3 -flto -funwind-tables
 WARN = -std=c11 -Wall -Wno-unused-parameter
 
 XDG_XML = $(WP)/stable/xdg-shell/xdg-shell.xml
 VP_XML = $(WP)/stable/viewporter/viewporter.xml
 TI_XML = $(WP)/unstable/text-input/text-input-unstable-v3.xml
 
-PKGS = xkbcommon wayland-client wayland-egl egl glesv2 cairo pangocairo gdk-pixbuf-2.0 libcurl json-c sqlite3 openssl zlib libqrencode dbus-1 libwebp libwebpdemux libavcodec libavformat libavutil libswscale libswresample libpipewire-0.3 opus ogg
+PKGS = xkbcommon wayland-client wayland-egl egl glesv2 cairo pangocairo pangoft2 freetype2 harfbuzz fontconfig libpng libjpeg libcurl json-c sqlite3 openssl zlib libqrencode dbus-1 libwebp libwebpdemux libavcodec libavformat libavutil libswscale libswresample libpipewire-0.3 opus ogg
 
 PROTO_HEADERS = \
 	core/xdg-shell-client-protocol.h \
@@ -44,6 +44,10 @@ CORE_SRCS = \
 
 APP_SRCS = \
 	src/main.c \
+	src/perf.c \
+	src/gpu_batch.c \
+	src/gpu_text.c \
+	src/async_snap.c \
 	src/platform.c \
 	src/store.c \
 	src/media.c \
@@ -90,7 +94,7 @@ core/text-input-unstable-v3-client-protocol.h:
 core/text-input-unstable-v3-protocol.c:
 	wayland-scanner private-code $(TI_XML) $@
 
-ztdiscord: $(APP_SRCS) src/ztdiscord.h core/zrnmetrocore.h core/ztlivetile.h $(PROTO_HEADERS) $(CORE_SRCS)
+ztdiscord: $(APP_SRCS) src/ztdiscord.h src/gpu_batch.h src/gpu_text.h src/async_snap.h core/zrnmetrocore.h core/ztlivetile.h $(PROTO_HEADERS) $(CORE_SRCS)
 	$(CC) $(SYSROOT_FLAGS) $(CFLAGS) $(WARN) -Icore -Isrc $(PKG_CFLAGS) $(RLOTTIE_CFLAGS) \
 		-o $@ $(APP_SRCS) $(CORE_SRCS) $(DM_WRAP_LDFLAGS) -rdynamic $(PKG_LIBS) $(RLOTTIE_LIBS) -lm -lpthread
 

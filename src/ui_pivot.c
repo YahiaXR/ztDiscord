@@ -1,508 +1,814 @@
 #include "ztdiscord.h"
+#include "zrnboard.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#define MAX_LIST_ITEMS 256
+#define PIV_TAB_COUNT 3
+#define PIV_ROW_H 68.0
+#define PIV_HDR_H 92.0
+#define PIV_LBL_Y 40.0
+#define PIV_LBL_SIZE 34.0
+#define PIV_LBL_GAP 26.0
+#define PIV_MAX_VIS_ROWS 48
 
-static struct ztd_channel g_dms[MAX_LIST_ITEMS];
-static int g_n_dms = 0;
-static struct ztd_guild g_guilds[MAX_LIST_ITEMS];
-static int g_n_guilds = 0;
-static struct ztd_channel g_gchans[MAX_LIST_ITEMS];
-static int g_n_gchans = 0;
-static struct ztd_user g_friends[MAX_LIST_ITEMS];
-static int g_n_friends = 0;
-static uint64_t g_snap_rev = 0;
-static char g_snap_guild_id[32];
+static const char *const k_piv_labels[PIV_TAB_COUNT] = { "messages", "servers", "friends" };
 
-static cairo_surface_t *g_bar_surf = NULL;
-static unsigned g_bar_rev = 1;
-static int g_bar_w = 0, g_bar_scale = 0;
-static uint64_t g_bar_data_rev = 0;
-static uint32_t g_bar_accent = 0;
-static int g_bar_theme = -1;
+static const uint32_t k_av_palette[8] = {
+	0x5865F2u, 0x3BA55Du, 0xFAA61Au, 0xED4245u,
+	0xEB459Eu, 0x1ABC9Cu, 0x9B59B6u, 0x3498DBu
+};
 
-static void refresh_lists_if_needed(void) {
-	uint64_t rev = store_revision() ^ (media_revision() << 32);
-	if (rev == g_snap_rev && strcmp(g_snap_guild_id, g_app.active_guild_id) == 0) return;
-	zmc_list_lock(true);
-	g_n_dms = store_get_dms(g_dms, MAX_LIST_ITEMS);
-	g_n_guilds = store_get_guilds(g_guilds, MAX_LIST_ITEMS);
-	g_n_friends = store_get_friends(g_friends, MAX_LIST_ITEMS);
-	if (g_app.active_guild_id[0]) {
-		g_n_gchans = store_get_guild_channels(g_app.active_guild_id, g_gchans, MAX_LIST_ITEMS);
-	} else {
-		g_n_gchans = 0;
+struct piv_fb_av {
+	double cx, cy, r;
+	uint32_t bg_rgb;
+	char initial[8];
+	bool pressed;
+	double p_y;
+};
+
+struct piv_badge {
+	char status[16];
+	double x, y, sz;
+	bool pressed;
+	double p_y;
+};
+
+static double g_lbl_w[PIV_TAB_COUNT];
+static double g_lbl_x[PIV_TAB_COUNT];
+static double g_lbl_cycle_w = 0.0;
+static int g_lbl_scale = 0;
+
+static int g_piv_idx = 0;
+static double g_piv_offset = 0.0;
+static double g_piv_snap_from = 0.0;
+static double g_piv_snap_to = 0.0;
+static int g_piv_snap_step = 0;
+static bool g_piv_snapping = false;
+static uint64_t g_piv_snap_start_us = 0;
+static const double g_piv_snap_ms = 240.0;
+
+static double g_tab_scroll[PIV_TAB_COUNT];
+static double g_tab_vel_y[PIV_TAB_COUNT];
+static bool g_tab_flinging = false;
+static uint64_t g_fling_us = 0;
+
+static bool g_piv_dragging = false;
+static int g_piv_drag_id = -1;
+static int g_piv_axis = 0;
+static double g_down_x = 0.0, g_down_y = 0.0, g_last_x = 0.0, g_last_y = 0.0;
+static double g_down_off = 0.0, g_down_scroll = 0.0;
+static double g_vel_x = 0.0;
+static uint32_t g_last_t = 0;
+static bool g_moved = false;
+
+static int g_press_row = -1;
+static int g_press_tab = -1;
+static double g_press_fx = 0.5, g_press_fy = 0.5;
+static double g_press_from = 0.0, g_press_to = 0.0, g_press_val = 0.0;
+static uint64_t g_press_start_us = 0;
+
+static double g_piv_squish = 0.0;
+static double g_piv_squish_vel = 0.0;
+static uint64_t g_piv_squish_us = 0;
+
+static int mod_pos(int a, int n) {
+	return ((a % n) + n) % n;
+}
+
+static double piv_header_h(void) {
+	return zmc_landscape() ? 64.0 : PIV_HDR_H;
+}
+
+static uint32_t hash_av_color(const char *name) {
+	uint32_t h = 2166136261u;
+	if (name) {
+		for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+			h ^= *p;
+			h *= 16777619u;
+		}
 	}
-	snprintf(g_snap_guild_id, sizeof(g_snap_guild_id), "%s", g_app.active_guild_id);
-	g_snap_rev = rev;
-	zmc_list_lock(false);
+	return k_av_palette[h & 7u];
 }
 
-static void draw_app_glyph(cairo_t *cr, double x, double y, double s) {
-	zmc_set_rgb(cr, zmc.accent);
-	cairo_rectangle(cr, x, y, s, s * 0.72);
-	cairo_fill(cr);
-	cairo_move_to(cr, x + s * 0.16, y + s * 0.72);
-	cairo_line_to(cr, x + s * 0.16, y + s * 0.94);
-	cairo_line_to(cr, x + s * 0.42, y + s * 0.72);
-	cairo_close_path(cr);
-	cairo_fill(cr);
-	zmc_bg(cr);
-	cairo_rectangle(cr, x + s * 0.23, y + s * 0.24, s * 0.18, s * 0.18);
-	cairo_rectangle(cr, x + s * 0.59, y + s * 0.24, s * 0.18, s * 0.18);
-	cairo_fill(cr);
-}
-
-static void utf8_initial(const char *s, char out[8]) {
-	if (!s || !s[0]) {
-		out[0] = '#';
+static void pick_initial(const char *name, char out[8]) {
+	out[0] = '?';
+	out[1] = '\0';
+	if (!name) return;
+	while (*name == ' ' || *name == '\t') name++;
+	if (!*name) return;
+	unsigned char c = (unsigned char)name[0];
+	if (c < 0x80) {
+		out[0] = (char)toupper(c);
 		out[1] = '\0';
-		return;
-	}
-	unsigned char c = (unsigned char)s[0];
-	size_t n = 1;
-	if ((c & 0xE0) == 0xC0) n = 2;
-	else if ((c & 0xF0) == 0xE0) n = 3;
-	else if ((c & 0xF8) == 0xF0) n = 4;
-	size_t i = 0;
-	for (; i < n && s[i]; i++) out[i] = s[i];
-	out[i] = '\0';
-	if (i == 1 && out[0] >= 'a' && out[0] <= 'z') out[0] -= 32;
-}
-
-static void draw_avatar_box(cairo_t *cr, const char *kind, const char *id, const char *hash,
-                            const char *name, double x, double y, double sz) {
-	if (media_draw_avatar(cr, kind, id, hash, x, y, sz)) return;
-	if (zmc.theme == ZMC_THEME_LIGHT) cairo_set_source_rgb(cr, 0.84, 0.84, 0.84);
-	else cairo_set_source_rgb(cr, 0.18, 0.18, 0.18);
-	cairo_rectangle(cr, x, y, sz, sz);
-	cairo_fill(cr);
-	char init[8];
-	utf8_initial(name, init);
-	zmc_fg(cr);
-	zmc_text_centred(cr, init, FONT_SEMILIGHT, sz * 0.44, x + sz * 0.5, y + sz * 0.22);
-}
-
-static void draw_status_dot(cairo_t *cr, const char *status, double x, double y, double sz) {
-	if (strcmp(status, "online") == 0) zmc_set_rgb(cr, 0x23A55A);
-	else if (strcmp(status, "idle") == 0) zmc_set_rgb(cr, 0xF0B232);
-	else if (strcmp(status, "dnd") == 0) zmc_set_rgb(cr, 0xF23F43);
-	else cairo_set_source_rgb(cr, 0.48, 0.48, 0.48);
-	cairo_rectangle(cr, x, y, sz, sz);
-	cairo_fill(cr);
-}
-
-static void draw_dm_row(cairo_t *cr, int row) {
-	if (row < 0 || row >= g_n_dms) return;
-	const struct ztd_channel *c = &g_dms[row];
-	const char *title = c->name[0] ? c->name : (c->recipient_name[0] ? c->recipient_name : "Direct Message");
-	draw_avatar_box(cr, "avatars", c->recipient_id, c->recipient_avatar, title, ZMC_MARGIN, 10, 48);
-
-	zmc_fg(cr);
-	zmc_text_line(cr, title, FONT_SEMILIGHT, 19, ZMC_MARGIN + 60, 12, zmc.width - ZMC_MARGIN * 2 - 108);
-
-	if (c->last_message_id[0]) {
-		char hhmm[16];
-		format_msg_hhmm(NULL, c->last_message_id, hhmm, sizeof(hhmm));
-		cairo_set_source_rgb(cr, 0.55, 0.55, 0.55);
-		double tw = zmc_text_width(hhmm, FONT_REGULAR, 11.5);
-		zmc_text(cr, hhmm, FONT_REGULAR, 11.5, zmc.width - ZMC_MARGIN - tw, 16, 0);
-	}
-
-	cairo_set_source_rgb(cr, 0.58, 0.58, 0.58);
-	zmc_text_line(cr, c->type == 3 ? "group chat" : "direct message",
-		FONT_REGULAR, 12.5, ZMC_MARGIN + 60, 38, zmc.width - ZMC_MARGIN * 2 - 108);
-
-	if (c->unread_count > 0) {
-		char badge[16];
-		snprintf(badge, sizeof(badge), "%d", c->unread_count > 99 ? 99 : c->unread_count);
-		double bw = fmax(22.0, zmc_text_width(badge, FONT_SEMIBOLD, 11) + 10);
-		double bx = zmc.width - ZMC_MARGIN - bw;
-		zmc_set_rgb(cr, zmc.accent);
-		cairo_rectangle(cr, bx, 36, bw, 18);
-		cairo_fill(cr);
-		cairo_set_source_rgb(cr, 1, 1, 1);
-		zmc_text_centred(cr, badge, FONT_SEMIBOLD, 11, bx + bw * 0.5, 38);
+	} else {
+		size_t n = 1;
+		while (n < 4 && (name[n] & 0xC0) == 0x80) n++;
+		memcpy(out, name, n);
+		out[n] = '\0';
 	}
 }
 
-static bool hit_dm_row(int row, double x, double y, struct zmc_hit *hit) {
-	(void)x; (void)y;
-	if (row < 0 || row >= g_n_dms) return false;
-	*hit = (struct zmc_hit){ .x = 0, .y = 0, .w = zmc.width, .h = 68, .action = ACT_OPEN_DM, .arg = row };
-	return true;
+static int tab_count_from_snap(const struct ztd_lists_snap *s, int tab) {
+	if (!s) return 0;
+	if (tab == 0) return s->n_dms;
+	if (tab == 1) return s->n_guilds;
+	return s->n_friends;
 }
 
-static void draw_guild_row(cairo_t *cr, int row) {
-	if (row < 0 || row >= g_n_guilds) return;
-	const struct ztd_guild *g = &g_guilds[row];
-	draw_avatar_box(cr, "icons", g->id, g->icon, g->name, ZMC_MARGIN, 10, 48);
-	zmc_fg(cr);
-	zmc_text_line(cr, g->name, FONT_SEMILIGHT, 19, ZMC_MARGIN + 60, 20, zmc.width - ZMC_MARGIN * 2 - 64);
+static double max_scroll_for_count(int n) {
+	double vh = zmc.height - piv_header_h() - ZTD_BOTTOM_BAR_H;
+	if (vh < 1.0) vh = 1.0;
+	double total = n * PIV_ROW_H + 12.0;
+	double ms = total - vh;
+	return ms > 0.0 ? ms : 0.0;
 }
 
-static bool hit_guild_row(int row, double x, double y, struct zmc_hit *hit) {
-	(void)x; (void)y;
-	if (row < 0 || row >= g_n_guilds) return false;
-	*hit = (struct zmc_hit){ .x = 0, .y = 0, .w = zmc.width, .h = 68, .action = ACT_OPEN_GUILD, .arg = row };
-	return true;
-}
-
-static void draw_gchan_row(cairo_t *cr, int row) {
-	if (row < 0 || row >= g_n_gchans) return;
-	const struct ztd_channel *c = &g_gchans[row];
-	char title[140];
-	snprintf(title, sizeof(title), "# %s", c->name[0] ? c->name : "channel");
-	zmc_fg(cr);
-	zmc_text_line(cr, title, FONT_SEMILIGHT, 19, ZMC_MARGIN, 10, zmc.width - ZMC_MARGIN * 2);
-	if (c->topic[0]) {
-		cairo_set_source_rgb(cr, 0.56, 0.56, 0.56);
-		zmc_text_line(cr, c->topic, FONT_REGULAR, 12, ZMC_MARGIN, 36, zmc.width - ZMC_MARGIN * 2);
-	}
-}
-
-static bool hit_gchan_row(int row, double x, double y, struct zmc_hit *hit) {
-	(void)x; (void)y;
-	if (row < 0 || row >= g_n_gchans) return false;
-	*hit = (struct zmc_hit){ .x = 0, .y = 0, .w = zmc.width, .h = 60, .action = ACT_OPEN_CHANNEL, .arg = row };
-	return true;
-}
-
-static void draw_friend_row(cairo_t *cr, int row) {
-	if (row < 0 || row >= g_n_friends) return;
-	const struct ztd_user *u = &g_friends[row];
-	char name[96];
-	display_name_pick(u->global_name, u->username, name, sizeof(name));
-	draw_avatar_box(cr, "avatars", u->id, u->avatar, name, ZMC_MARGIN, 10, 48);
-	draw_status_dot(cr, u->status, ZMC_MARGIN + 38, 48, 10);
-	zmc_fg(cr);
-	zmc_text_line(cr, name, FONT_SEMILIGHT, 19, ZMC_MARGIN + 60, 12, zmc.width - ZMC_MARGIN * 2 - 64);
-	cairo_set_source_rgb(cr, 0.56, 0.56, 0.56);
-	zmc_text_line(cr, u->status[0] ? u->status : "offline", FONT_REGULAR, 12.5,
-		ZMC_MARGIN + 60, 38, zmc.width - ZMC_MARGIN * 2 - 64);
-}
-
-static bool hit_friend_row(int row, double x, double y, struct zmc_hit *hit) {
-	(void)x; (void)y;
-	if (row < 0 || row >= g_n_friends) return false;
-	*hit = (struct zmc_hit){ .x = 0, .y = 0, .w = zmc.width, .h = 68, .action = ACT_OPEN_FRIEND, .arg = row };
-	return true;
-}
-
-static double render_mentions_page(cairo_t *cr) {
-	double y = zmc_header(cr, "mentions");
-	struct ztd_mention items[64];
-	int n = store_get_mentions(items, 64);
-	if (n == 0) {
-		cairo_set_source_rgb(cr, 0.58, 0.58, 0.58);
-		zmc_text(cr, "No mentions yet.", FONT_SEMILIGHT, 18, ZMC_MARGIN, y + 12, zmc.width - 2 * ZMC_MARGIN);
-		return y + 100;
-	}
-	for (int i = 0; i < n; i++) {
-		char hhmm[16];
-		format_msg_hhmm(items[i].timestamp, items[i].id, hhmm, sizeof(hhmm));
-		char title[128];
-		snprintf(title, sizeof(title), "%s  •  %s", items[i].author_name, hhmm);
-		y = zmc_entry(cr, y, title, items[i].content, ACT_OPEN_MENTION, i);
-	}
-	return y + ZTD_BOTTOM_BAR_H + 16;
-}
-
-static double render_settings_page(cairo_t *cr) {
-	double y = zmc_header(cr, "settings");
-	struct ztd_config cfg = config_snapshot();
-	char name[96];
-	display_name_pick(cfg.global_name, cfg.username, name, sizeof(name));
-	y = zmc_field(cr, y, "ACCOUNT", name);
-	y = zmc_field(cr, y, "GATEWAY", g_app.gateway_connected ? "connected" : (g_app.gateway_status[0] ? g_app.gateway_status : "connecting..."));
-	y = zmc_field(cr, y, "PLATFORM MODE", platform_ztos_live_tiles_enabled() ? "ztOS (Live Tiles + theme)" : "Standalone Linux (D-Bus + local config)");
-	y = zmc_choice(cr, y, "theme", zmc.theme == ZMC_THEME_LIGHT ? "light" : "dark", ACT_TOGGLE_THEME);
-	char acc[24];
-	snprintf(acc, sizeof(acc), "#%06X", zmc.accent & 0xFFFFFFu);
-	y = zmc_field(cr, y, "ACCENT", acc);
-	y += 12;
-	y = zmc_button(cr, ZMC_MARGIN, y, 160, "sign out", ACT_LOGOUT, 0);
-	return y + 32;
-}
-
-double ui_pivot_render(cairo_t *cr, int page) {
-	if (page == PAGE_MENTIONS) return render_mentions_page(cr);
-	if (page == PAGE_SETTINGS) return render_settings_page(cr);
-
-	refresh_lists_if_needed();
-	double y = 0;
-
-	if (page == PAGE_GUILD_CHANNELS) {
-		y = zmc_header(cr, g_app.active_guild_name[0] ? g_app.active_guild_name : "channels");
-		if (g_n_gchans == 0) {
-			cairo_set_source_rgb(cr, 0.58, 0.58, 0.58);
-			zmc_text(cr, "Loading channels...", FONT_SEMILIGHT, 18, ZMC_MARGIN, y + 12, zmc.width - 2 * ZMC_MARGIN);
-			return y + 120;
-		}
-		struct zmc_list list = {
-			.count = g_n_gchans,
-			.row_h = 60,
-			.revision = g_snap_rev,
-			.draw_row = draw_gchan_row,
-			.row_hit = hit_gchan_row,
-		};
-		return zmc_list(cr, y, &list) + ZTD_BOTTOM_BAR_H + 12;
-	}
-
-	if (page == PAGE_MESSAGES) {
-		zmc.pivot_after = "friends";
-		y = zmc_pivot_next(cr, "messages", "servers", ZMC_ACT_PIVOT, PAGE_SERVERS);
-		draw_app_glyph(cr, zmc.width - ZMC_MARGIN - 20, 14, 18);
-		if (g_n_dms == 0) {
-			cairo_set_source_rgb(cr, 0.58, 0.58, 0.58);
-			zmc_text(cr, g_app.gateway_connected ? "No direct messages yet." : "Syncing direct messages...",
-				FONT_SEMILIGHT, 18, ZMC_MARGIN, y + 12, zmc.width - 2 * ZMC_MARGIN);
-			return y + ZTD_BOTTOM_BAR_H + 120;
-		}
-		struct zmc_list list = {
-			.count = g_n_dms,
-			.row_h = 68,
-			.revision = g_snap_rev,
-			.draw_row = draw_dm_row,
-			.row_hit = hit_dm_row,
-		};
-		return zmc_list(cr, y, &list) + ZTD_BOTTOM_BAR_H + 12;
-	}
-
-	if (page == PAGE_SERVERS) {
-		zmc.pivot_after = "messages";
-		y = zmc_pivot_next(cr, "servers", "friends", ZMC_ACT_PIVOT, PAGE_FRIENDS);
-		draw_app_glyph(cr, zmc.width - ZMC_MARGIN - 20, 14, 18);
-		if (g_n_guilds == 0) {
-			cairo_set_source_rgb(cr, 0.58, 0.58, 0.58);
-			zmc_text(cr, g_app.gateway_connected ? "No servers found." : "Syncing servers...",
-				FONT_SEMILIGHT, 18, ZMC_MARGIN, y + 12, zmc.width - 2 * ZMC_MARGIN);
-			return y + ZTD_BOTTOM_BAR_H + 120;
-		}
-		struct zmc_list list = {
-			.count = g_n_guilds,
-			.row_h = 68,
-			.revision = g_snap_rev,
-			.draw_row = draw_guild_row,
-			.row_hit = hit_guild_row,
-		};
-		return zmc_list(cr, y, &list) + ZTD_BOTTOM_BAR_H + 12;
-	}
-
-	zmc.pivot_after = "servers";
-	y = zmc_pivot_next(cr, "friends", "messages", ZMC_ACT_PIVOT, PAGE_MESSAGES);
-	draw_app_glyph(cr, zmc.width - ZMC_MARGIN - 20, 14, 18);
-	if (g_n_friends == 0) {
-		cairo_set_source_rgb(cr, 0.58, 0.58, 0.58);
-		zmc_text(cr, g_app.gateway_connected ? "No friends loaded yet." : "Syncing friends...",
-			FONT_SEMILIGHT, 18, ZMC_MARGIN, y + 12, zmc.width - 2 * ZMC_MARGIN);
-		return y + ZTD_BOTTOM_BAR_H + 120;
-	}
-	struct zmc_list list = {
-		.count = g_n_friends,
-		.row_h = 68,
-		.revision = g_snap_rev,
-		.draw_row = draw_friend_row,
-		.row_hit = hit_friend_row,
-	};
-	return zmc_list(cr, y, &list) + ZTD_BOTTOM_BAR_H + 12;
-}
-
-static void redraw_bottom_bar_surface(void) {
+static void ensure_label_metrics(void) {
 	int scale = zmc.scale > 0 ? zmc.scale : 1;
-	int pw = zmc.width * scale;
-	int ph = (int)(ZTD_BOTTOM_BAR_H * scale);
-	if (pw <= 0 || ph <= 0) return;
-	if (!g_bar_surf || g_bar_w != pw || g_bar_scale != scale) {
-		if (g_bar_surf) cairo_surface_destroy(g_bar_surf);
-		g_bar_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
-		g_bar_w = pw;
-		g_bar_scale = scale;
+	if (g_lbl_scale == scale && g_lbl_cycle_w > 1.0) return;
+	double x = 0.0;
+	for (int i = 0; i < PIV_TAB_COUNT; i++) {
+		g_lbl_x[i] = x;
+		g_lbl_w[i] = gpu_text_measure_width(k_piv_labels[i], ZTD_FONT_LIGHT, PIV_LBL_SIZE);
+		x += g_lbl_w[i] + PIV_LBL_GAP;
 	}
-	cairo_t *cr = cairo_create(g_bar_surf);
-	cairo_scale(cr, scale, scale);
-	if (zmc.theme == ZMC_THEME_LIGHT) cairo_set_source_rgb(cr, 0.94, 0.94, 0.94);
-	else cairo_set_source_rgb(cr, 0.08, 0.08, 0.08);
-	cairo_paint(cr);
+	g_lbl_cycle_w = x;
+	g_lbl_scale = scale;
+}
 
-	if (zmc.theme == ZMC_THEME_LIGHT) cairo_set_source_rgb(cr, 0.80, 0.80, 0.80);
-	else cairo_set_source_rgb(cr, 0.22, 0.22, 0.22);
-	cairo_set_line_width(cr, 1.0);
-	cairo_move_to(cr, 0, 0.5);
-	cairo_line_to(cr, zmc.width, 0.5);
-	cairo_stroke(cr);
+static void push_row_tilt(bool on, double x_off, double row_y) {
+	if (on) gpu_batch_push_tilt(x_off, row_y, zmc.width, PIV_ROW_H, g_press_val, g_press_fx, g_press_fy);
+}
 
-	struct ztd_config cfg = config_snapshot();
-	char name[96];
-	display_name_pick(cfg.global_name, cfg.username, name, sizeof(name));
-	draw_avatar_box(cr, "avatars", cfg.user_id, cfg.avatar, name, ZMC_MARGIN, 11, 38);
-	draw_status_dot(cr, g_app.gateway_connected ? (cfg.status[0] ? cfg.status : "online") : "offline",
-		ZMC_MARGIN + 30, 41, 9);
+static void pop_row_tilt(bool on) {
+	if (on) gpu_batch_pop_transform();
+}
 
-	zmc_fg(cr);
-	zmc_text_line(cr, name, FONT_SEMIBOLD, 14.5, ZMC_MARGIN + 48, 12, zmc.width - 170);
-	cairo_set_source_rgb(cr, 0.58, 0.58, 0.58);
-	const char *st = g_app.gateway_connected ? (cfg.status[0] ? cfg.status : "online") : (g_app.gateway_status[0] ? g_app.gateway_status : "connecting...");
-	zmc_text_line(cr, st, FONT_REGULAR, 11.5, ZMC_MARGIN + 48, 32, zmc.width - 170);
+void ztd_pivot_set_tab(int tab) {
+	g_piv_idx = mod_pos(tab, PIV_TAB_COUNT);
+	g_piv_offset = 0.0;
+	g_piv_snapping = false;
+	g_piv_snap_step = 0;
+}
 
-	double set_cx = zmc.width - ZMC_MARGIN - 20;
-	double mnt_cx = set_cx - 48;
-	double cy = ZTD_BOTTOM_BAR_H * 0.5;
-	double r = 17;
+int ztd_pivot_get_tab(void) {
+	return g_piv_idx;
+}
 
-	zmc_fg(cr);
-	cairo_set_line_width(cr, 1.6);
-	cairo_arc(cr, mnt_cx, cy, r, 0, 2 * M_PI);
-	cairo_stroke(cr);
-	zmc_text_centred(cr, "@", FONT_SEMIBOLD, 15, mnt_cx, cy - 10);
+struct piv_slice {
+	int tab;
+	double x_off;
+	bool is_primary;
+	int r0, r1;
+	double scr;
+	bool squish_on;
+	gpu_tex_t av_tex[PIV_MAX_VIS_ROWS];
+	float av_uv[PIV_MAX_VIS_ROWS][4];
+	bool av_cutout[PIV_MAX_VIS_ROWS];
+	double unread_bw[PIV_MAX_VIS_ROWS];
+	char unread_txt[PIV_MAX_VIS_ROWS][16];
+	struct piv_fb_av fb_avs[PIV_MAX_VIS_ROWS];
+	int n_fb;
+	struct piv_badge badges[PIV_MAX_VIS_ROWS];
+	int n_badges;
+};
 
-	int unread = store_mentions_unread_count();
+static double g_hhmm_w = 0.0;
+
+static void draw_tab_slices(const struct ztd_lists_snap *snap, struct piv_slice *slices, int n_slices,
+	uint32_t bg_rgb, uint32_t fg_rgb) {
+	if (!snap) return;
+	double clip_top = piv_header_h();
+	double clip_bot = zmc.height - ZTD_BOTTOM_BAR_H;
+	double vh = clip_bot - clip_top;
+	if (vh <= 0.0 || n_slices <= 0) return;
+
+	if (g_hhmm_w <= 0.0) g_hhmm_w = gpu_text_measure_width("00:00", ZTD_FONT_REGULAR, 11.5);
+
+	for (int s = 0; s < n_slices; s++) {
+		struct piv_slice *sl = &slices[s];
+		sl->r0 = 0; sl->r1 = -1; sl->n_fb = 0; sl->n_badges = 0; sl->squish_on = false;
+		int n = tab_count_from_snap(snap, sl->tab);
+		sl->scr = g_tab_scroll[sl->tab];
+		int r0 = (int)floor(sl->scr / PIV_ROW_H);
+		int r1 = (int)ceil((sl->scr + vh) / PIV_ROW_H);
+		if (r0 < 0) r0 = 0;
+		if (r1 >= n) r1 = n - 1;
+		if (r1 - r0 + 1 > PIV_MAX_VIS_ROWS) r1 = r0 + PIV_MAX_VIS_ROWS - 1;
+		sl->r0 = r0; sl->r1 = r1;
+		if (r1 < r0) continue;
+		memset(sl->av_tex, 0, sizeof(sl->av_tex));
+		memset(sl->av_cutout, 0, sizeof(sl->av_cutout));
+		memset(sl->unread_bw, 0, sizeof(sl->unread_bw));
+		sl->squish_on = (sl->is_primary && fabs(g_piv_offset) < 0.5 && fabs(g_piv_squish) > 0.002);
+
+		if (sl->squish_on) gpu_batch_push_squish(clip_top, clip_bot, g_piv_squish);
+		for (int row = r0; row <= r1; row++) {
+			int vi = row - r0;
+			double row_y = clip_top + row * PIV_ROW_H - sl->scr;
+			bool pr = (sl->is_primary && fabs(g_piv_offset) < 0.5 &&
+			           g_press_row == row && g_press_tab == sl->tab && g_press_val > 0.005);
+
+			if (sl->tab == 0 && snap->dms && snap->dms[row].unread_count > 0) {
+				const struct ztd_channel *c = &snap->dms[row];
+				snprintf(sl->unread_txt[vi], sizeof(sl->unread_txt[vi]), "%d", c->unread_count > 99 ? 99 : c->unread_count);
+				double bw = (c->unread_count >= 10) ? 26.0 : 22.0;
+				sl->unread_bw[vi] = bw;
+				double bx = sl->x_off + zmc.width - ZMC_MARGIN - bw;
+				push_row_tilt(pr, sl->x_off, row_y);
+				gpu_batch_sdf_rect(bx, row_y + 36.0, bw, 18.0, 0.0, 0.0, zmc.accent, 1.0f);
+				pop_row_tilt(pr);
+			}
+
+			const char *kind = (sl->tab == 1) ? "icons" : "avatars";
+			const char *id = "";
+			const char *hash = "";
+			const char *name = "";
+			char fnbuf[96];
+			if (sl->tab == 0 && snap->dms) {
+				const struct ztd_channel *c = &snap->dms[row];
+				id = c->recipient_id;
+				hash = c->recipient_avatar;
+				name = c->name[0] ? c->name : (c->recipient_name[0] ? c->recipient_name : "Direct Message");
+				sl->av_cutout[vi] = (c->type == 1 && id[0] != '\0');
+			} else if (sl->tab == 1 && snap->guilds) {
+				id = snap->guilds[row].id;
+				hash = snap->guilds[row].icon;
+				name = snap->guilds[row].name;
+			} else if (sl->tab == 2 && snap->friends) {
+				id = snap->friends[row].id;
+				hash = snap->friends[row].avatar;
+				display_name_pick(snap->friends[row].global_name, snap->friends[row].username, fnbuf, sizeof(fnbuf));
+				name = fnbuf;
+				sl->av_cutout[vi] = true;
+			}
+
+			sl->av_tex[vi] = media_avatar_tex(kind, id, hash, sl->av_uv[vi]);
+			if (!sl->av_tex[vi] && sl->n_fb < PIV_MAX_VIS_ROWS) {
+				struct piv_fb_av *fb = &sl->fb_avs[sl->n_fb++];
+				fb->cx = sl->x_off + ZMC_MARGIN + 24.0;
+				fb->cy = row_y + 10.0 + 24.0;
+				fb->r = 24.0;
+				fb->bg_rgb = hash_av_color(name);
+				pick_initial(name, fb->initial);
+				fb->pressed = pr;
+				fb->p_y = row_y;
+				push_row_tilt(pr, sl->x_off, row_y);
+				gpu_batch_sdf_circle(fb->cx, fb->cy, fb->r, 0.0, fb->bg_rgb, 1.0f);
+				pop_row_tilt(pr);
+			}
+			if (sl->tab == 0 && snap->dms) {
+				const struct ztd_channel *c = &snap->dms[row];
+				if (c->type == 1 && c->recipient_id[0] && sl->n_badges < PIV_MAX_VIS_ROWS) {
+					const char *st = (snap->dm_status && snap->dm_status[row][0]) ? snap->dm_status[row] : "offline";
+					snprintf(sl->badges[sl->n_badges].status, sizeof(sl->badges[0].status), "%.15s", st);
+					sl->badges[sl->n_badges].x = sl->x_off + ZMC_MARGIN;
+					sl->badges[sl->n_badges].y = row_y + 10.0;
+					sl->badges[sl->n_badges].sz = 48.0;
+					sl->badges[sl->n_badges].pressed = pr;
+					sl->badges[sl->n_badges].p_y = row_y;
+					sl->n_badges++;
+				}
+			} else if (sl->tab == 2 && snap->friends && sl->n_badges < PIV_MAX_VIS_ROWS) {
+				const char *st = snap->friends[row].status[0] ? snap->friends[row].status : "offline";
+				snprintf(sl->badges[sl->n_badges].status, sizeof(sl->badges[0].status), "%.15s", st);
+				sl->badges[sl->n_badges].x = sl->x_off + ZMC_MARGIN;
+				sl->badges[sl->n_badges].y = row_y + 10.0;
+				sl->badges[sl->n_badges].sz = 48.0;
+				sl->badges[sl->n_badges].pressed = pr;
+				sl->badges[sl->n_badges].p_y = row_y;
+				sl->n_badges++;
+			}
+		}
+		for (int i = 0; i < sl->n_badges; i++) {
+			push_row_tilt(sl->badges[i].pressed, sl->x_off, sl->badges[i].p_y);
+			gpu_batch_status_badge(sl->badges[i].status, sl->badges[i].x, sl->badges[i].y, sl->badges[i].sz, bg_rgb);
+			pop_row_tilt(sl->badges[i].pressed);
+		}
+		if (sl->squish_on) gpu_batch_pop_transform();
+	}
+
+	for (int s = 0; s < n_slices; s++) {
+		struct piv_slice *sl = &slices[s];
+		if (sl->r1 < sl->r0) continue;
+		if (sl->squish_on) gpu_batch_push_squish(clip_top, clip_bot, g_piv_squish);
+		for (int row = sl->r0; row <= sl->r1; row++) {
+			int vi = row - sl->r0;
+			if (!sl->av_tex[vi]) continue;
+			double row_y = clip_top + row * PIV_ROW_H - sl->scr;
+			bool pr = (sl->is_primary && fabs(g_piv_offset) < 0.5 &&
+			           g_press_row == row && g_press_tab == sl->tab && g_press_val > 0.005);
+			push_row_tilt(pr, sl->x_off, row_y);
+			gpu_batch_avatar_quad(sl->av_tex[vi], sl->av_uv[vi][0], sl->av_uv[vi][1], sl->av_uv[vi][2], sl->av_uv[vi][3],
+				sl->x_off + ZMC_MARGIN, row_y + 10.0, 48.0, sl->av_cutout[vi], 1.0f);
+			pop_row_tilt(pr);
+		}
+		if (sl->squish_on) gpu_batch_pop_transform();
+	}
+
+	uint32_t sub_rgb = 0x949494u;
+	for (int s = 0; s < n_slices; s++) {
+		struct piv_slice *sl = &slices[s];
+		if (sl->r1 < sl->r0) continue;
+		if (sl->squish_on) gpu_batch_push_squish(clip_top, clip_bot, g_piv_squish);
+		for (int row = sl->r0; row <= sl->r1; row++) {
+			int vi = row - sl->r0;
+			double row_y = clip_top + row * PIV_ROW_H - sl->scr;
+			bool pr = (sl->is_primary && fabs(g_piv_offset) < 0.5 &&
+			           g_press_row == row && g_press_tab == sl->tab && g_press_val > 0.005);
+			double tx = sl->x_off + ZMC_MARGIN + 60.0;
+			double tw_max = zmc.width - ZMC_MARGIN * 2.0 - 108.0;
+
+			push_row_tilt(pr, sl->x_off, row_y);
+			if (sl->tab == 0 && snap->dms) {
+				const struct ztd_channel *c = &snap->dms[row];
+				const char *title = c->name[0] ? c->name : (c->recipient_name[0] ? c->recipient_name : "Direct Message");
+				gpu_text_draw_str(title, ZTD_FONT_SEMILIGHT, 19.0, tx, row_y + 12.0, tw_max, true, fg_rgb, 1.0f);
+				gpu_text_draw_str(c->type == 3 ? "group chat" : "direct message",
+					ZTD_FONT_REGULAR, 12.5, tx, row_y + 38.0, tw_max, true, sub_rgb, 1.0f);
+				if (c->last_message_id[0]) {
+					char hhmm[16];
+					format_msg_hhmm(NULL, c->last_message_id, hhmm, sizeof(hhmm));
+					gpu_text_draw_str(hhmm, ZTD_FONT_REGULAR, 11.5, sl->x_off + zmc.width - ZMC_MARGIN - g_hhmm_w,
+						row_y + 16.0, 0.0, false, sub_rgb, 1.0f);
+				}
+				if (sl->unread_bw[vi] > 0.0) {
+					double bx = sl->x_off + zmc.width - ZMC_MARGIN - sl->unread_bw[vi];
+					gpu_text_draw_str_centred(sl->unread_txt[vi], ZTD_FONT_SEMIBOLD, 11.0,
+						bx + sl->unread_bw[vi] * 0.5, row_y + 38.0, 0xFFFFFFu, 1.0f);
+				}
+			} else if (sl->tab == 1 && snap->guilds) {
+				double gw = zmc.width - ZMC_MARGIN * 2.0 - 64.0;
+				gpu_text_draw_str(snap->guilds[row].name, ZTD_FONT_SEMILIGHT, 19.0, tx, row_y + 20.0, gw, true, fg_rgb, 1.0f);
+			} else if (sl->tab == 2 && snap->friends) {
+				const struct ztd_user *u = &snap->friends[row];
+				char name[96];
+				display_name_pick(u->global_name, u->username, name, sizeof(name));
+				double fw = zmc.width - ZMC_MARGIN * 2.0 - 64.0;
+				gpu_text_draw_str(name, ZTD_FONT_SEMILIGHT, 19.0, tx, row_y + 12.0, fw, true, fg_rgb, 1.0f);
+				const char *st = u->status[0] ? u->status : "offline";
+				gpu_text_draw_str(st, ZTD_FONT_REGULAR, 12.5, tx, row_y + 38.0, fw, true, sub_rgb, 1.0f);
+			}
+			pop_row_tilt(pr);
+		}
+		for (int f = 0; f < sl->n_fb; f++) {
+			const struct piv_fb_av *fb = &sl->fb_avs[f];
+			push_row_tilt(fb->pressed, sl->x_off, fb->p_y);
+			gpu_text_draw_str_centred(fb->initial, ZTD_FONT_SEMIBOLD, 19.0, fb->cx, fb->cy - 11.0, 0xFFFFFFu, 1.0f);
+			pop_row_tilt(fb->pressed);
+		}
+		if (sl->squish_on) gpu_batch_pop_transform();
+	}
+}
+
+static void render_header(double live_pos, uint32_t bg_rgb, uint32_t fg_rgb) {
+	ensure_label_metrics();
+	double hh = piv_header_h();
+	bool light = (zmc.theme == ZMC_THEME_LIGHT);
+	uint32_t dim_rgb = light ? 0x999999u : 0x787878u;
+
+	gpu_text_draw_str("ZTDISCORD", ZTD_FONT_SEMIBOLD, 12.5, ZMC_MARGIN, zmc_landscape() ? 4.0 : 12.0,
+		zmc.width - 2.0 * ZMC_MARGIN, false, fg_rgb, 1.0f);
+
+	int base_idx = mod_pos((int)floor(live_pos), PIV_TAB_COUNT);
+	double frac = live_pos - floor(live_pos);
+	double span_step = g_lbl_w[base_idx] + PIV_LBL_GAP;
+	double shift = g_lbl_x[base_idx] + frac * span_step;
+	double ly = zmc_landscape() ? 18.0 : PIV_LBL_Y;
+	int active_idx = mod_pos((int)lround(live_pos), PIV_TAB_COUNT);
+
+	gpu_batch_scissor_push(0.0, 0.0, zmc.width, hh);
+	for (int cyc = -1; cyc <= 2; cyc++) {
+		for (int t = 0; t < PIV_TAB_COUNT; t++) {
+			double x = ZMC_MARGIN + cyc * g_lbl_cycle_w + g_lbl_x[t] - shift;
+			if (x + g_lbl_w[t] <= 0.0 || x >= zmc.width) continue;
+			gpu_text_draw_str(k_piv_labels[t], ZTD_FONT_LIGHT, PIV_LBL_SIZE, x, ly, 0.0, false,
+				(t == active_idx) ? fg_rgb : dim_rgb, 1.0f);
+		}
+	}
+	gpu_batch_scissor_pop();
+}
+
+static void render_bottom_bar(const struct ztd_lists_snap *snap, uint32_t fg_rgb) {
+	bool light = (zmc.theme == ZMC_THEME_LIGHT);
+	uint32_t bar_bg = light ? 0xF0F0F0u : 0x141414u;
+	uint32_t div_rgb = light ? 0xCCCCCCu : 0x383838u;
+	double bar_y = zmc.height - ZTD_BOTTOM_BAR_H;
+	double set_cx = zmc.width - ZMC_MARGIN - 20.0;
+	double mnt_cx = set_cx - 48.0;
+	double cy = bar_y + ZTD_BOTTOM_BAR_H * 0.5;
+	double r = 17.0;
+	int unread = snap ? snap->mentions_unread : 0;
+
+	gpu_batch_rect(0.0, bar_y, zmc.width, ZTD_BOTTOM_BAR_H, bar_bg, 1.0f);
+	gpu_batch_rect(0.0, bar_y, zmc.width, 1.0, div_rgb, 1.0f);
+
+	gpu_batch_sdf_circle(mnt_cx, cy, r, 1.6, fg_rgb, 1.0f);
 	if (unread > 0) {
-		zmc_set_rgb(cr, zmc.accent);
-		cairo_rectangle(cr, mnt_cx + 8, cy - 18, 10, 10);
-		cairo_fill(cr);
+		gpu_batch_sdf_circle(mnt_cx + 12.0, cy - 12.0, 5.0, 0.0, zmc.accent, 1.0f);
 	}
 
-	zmc_fg(cr);
-	cairo_set_line_width(cr, 1.6);
-	cairo_arc(cr, set_cx, cy, r, 0, 2 * M_PI);
-	cairo_stroke(cr);
-	cairo_arc(cr, set_cx, cy, 4.5, 0, 2 * M_PI);
-	cairo_stroke(cr);
+	gpu_batch_sdf_circle(set_cx, cy, r, 1.6, fg_rgb, 1.0f);
+	gpu_batch_sdf_circle(set_cx, cy, 4.5, 1.6, fg_rgb, 1.0f);
 	for (int i = 0; i < 6; i++) {
 		double a = i * (M_PI / 3.0);
-		cairo_move_to(cr, set_cx + cos(a) * 6.5, cy + sin(a) * 6.5);
-		cairo_line_to(cr, set_cx + cos(a) * 9.5, cy + sin(a) * 9.5);
+		gpu_batch_sdf_line(set_cx + cos(a) * 6.5, cy + sin(a) * 6.5,
+			set_cx + cos(a) * 9.5, cy + sin(a) * 9.5, 1.6, fg_rgb, 1.0f);
 	}
-	cairo_stroke(cr);
 
-	cairo_destroy(cr);
-	g_bar_rev++;
-	g_bar_data_rev = store_revision() ^ (media_revision() << 32) ^ (g_app.gateway_connected ? 1ULL : 0ULL);
-	g_bar_accent = zmc.accent;
-	g_bar_theme = zmc.theme;
+	struct ztd_config cfg = config_snapshot();
+	char name[96];
+	display_name_pick(cfg.global_name, cfg.username, name, sizeof(name));
+	const char *my_status = g_app.gateway_connected
+		? (cfg.status[0] ? cfg.status : "online")
+		: "offline";
+	float my_uv[4] = { 0, 0, 1, 1 };
+	gpu_tex_t my_av = media_avatar_tex("avatars", cfg.user_id, cfg.avatar, my_uv);
+	if (!my_av) {
+		gpu_batch_sdf_circle(ZMC_MARGIN + 19.0, bar_y + 30.0, 19.0, 0.0, zmc.accent, 1.0f);
+	}
+	gpu_batch_status_badge(my_status, ZMC_MARGIN, bar_y + 11.0, 38.0, bar_bg);
+
+	if (my_av) {
+		gpu_batch_avatar_quad(my_av, my_uv[0], my_uv[1], my_uv[2], my_uv[3],
+			ZMC_MARGIN, bar_y + 11.0, 38.0, true, 1.0f);
+	}
+
+	const char *st_line = g_app.gateway_connected
+		? (cfg.custom_status[0] ? cfg.custom_status : (cfg.status[0] ? cfg.status : "online"))
+		: (g_app.gateway_status[0] ? g_app.gateway_status : "connecting...");
+
+	gpu_text_draw_str(name, ZTD_FONT_SEMIBOLD, 14.5, ZMC_MARGIN + 48.0, bar_y + 12.0,
+		zmc.width - 170.0, true, fg_rgb, 1.0f);
+	gpu_text_draw_str(st_line, ZTD_FONT_REGULAR, 11.5, ZMC_MARGIN + 48.0, bar_y + 32.0,
+		zmc.width - 170.0, true, 0x949494u, 1.0f);
+	gpu_text_draw_str_centred("@", ZTD_FONT_SEMIBOLD, 15.0, mnt_cx, cy - 10.0, fg_rgb, 1.0f);
+	if (!my_av) {
+		char init[8];
+		pick_initial(name, init);
+		gpu_text_draw_str_centred(init, ZTD_FONT_SEMIBOLD, 15.0, ZMC_MARGIN + 19.0, bar_y + 21.0, 0xFFFFFFu, 1.0f);
+	}
 }
 
-void ui_pivot_overlay(int page) {
-	if (page != PAGE_MESSAGES && page != PAGE_SERVERS && page != PAGE_FRIENDS && page != PAGE_GUILD_CHANNELS) return;
-	uint64_t drev = store_revision() ^ (media_revision() << 32) ^ (g_app.gateway_connected ? 1ULL : 0ULL);
-	if (!g_bar_surf || g_bar_w != zmc.width * (zmc.scale > 0 ? zmc.scale : 1) ||
-	    g_bar_scale != (zmc.scale > 0 ? zmc.scale : 1) ||
-	    g_bar_data_rev != drev || g_bar_accent != zmc.accent || g_bar_theme != zmc.theme) {
-		zmc_list_lock(true);
-		redraw_bottom_bar_surface();
-		zmc_list_lock(false);
+void ui_pivot_render(void) {
+	struct ztd_lists_snap *snap = async_snap_acquire_lists();
+	uint32_t bg_rgb = zmc_bg_color();
+	uint32_t fg_rgb = zmc_fg_color();
+	double clip_top = piv_header_h();
+	double clip_bot = zmc.height - ZTD_BOTTOM_BAR_H;
+	double live_pos = (double)g_piv_idx - g_piv_offset / fmax(1.0, (double)zmc.width);
+
+	if (snap && clip_bot > clip_top) {
+		struct piv_slice slices[2];
+		int n_slices = 1;
+		slices[0].tab = g_piv_idx;
+		slices[0].x_off = g_piv_offset;
+		slices[0].is_primary = true;
+		if (fabs(g_piv_offset) > 0.5) {
+			n_slices = 2;
+			if (g_piv_offset < 0.0) {
+				slices[1].tab = mod_pos(g_piv_idx + 1, PIV_TAB_COUNT);
+				slices[1].x_off = g_piv_offset + zmc.width;
+			} else {
+				slices[1].tab = mod_pos(g_piv_idx - 1, PIV_TAB_COUNT);
+				slices[1].x_off = g_piv_offset - zmc.width;
+			}
+			slices[1].is_primary = false;
+		}
+		gpu_batch_scissor_push(0.0, clip_top, zmc.width, clip_bot - clip_top);
+		draw_tab_slices(snap, slices, n_slices, bg_rgb, fg_rgb);
+		gpu_batch_scissor_pop();
 	}
-	if (!g_bar_surf) return;
-	double y0 = zmc.height - ZTD_BOTTOM_BAR_H;
-	double corners[4][3] = {
-		{ 0, y0, 0 },
-		{ zmc.width, y0, 0 },
-		{ 0, zmc.height, 0 },
-		{ zmc.width, zmc.height, 0 },
-	};
-	zmc_gpu_quad(g_bar_surf, g_bar_rev, corners, 1.0);
+
+	render_header(live_pos, bg_rgb, fg_rgb);
+	render_bottom_bar(snap, fg_rgb);
+	if (snap) async_snap_release_lists(snap);
+}
+
+bool ui_pivot_wants_frame(void) {
+	if (ztd_nav_page() != GPU_PAGE_PIVOT || ui_boards_covers_screen()) return false;
+	return g_piv_snapping || g_tab_flinging ||
+	       (!g_piv_dragging && fabs(g_piv_squish) > 0.002) ||
+	       (g_press_row >= 0 && (fabs(g_press_val - g_press_to) > 0.005 || g_press_to == 0.0));
+}
+
+void ui_pivot_step_frame(void) {
+	if (ztd_nav_page() != GPU_PAGE_PIVOT || ui_boards_covers_screen()) {
+		g_piv_snapping = false;
+		g_tab_flinging = false;
+		perf_mark_steady_scroll(false);
+		return;
+	}
+	uint64_t now_us = platform_now_us();
+
+	if (g_piv_snapping) {
+		double t = (double)(now_us - g_piv_snap_start_us) / (g_piv_snap_ms * 1000.0);
+		if (t >= 1.0) {
+			g_piv_snapping = false;
+			g_piv_idx = mod_pos(g_piv_idx + g_piv_snap_step, PIV_TAB_COUNT);
+			g_piv_offset = 0.0;
+			g_piv_snap_step = 0;
+		} else {
+			double e = zb_swivel_ease(t, 1);
+			g_piv_offset = g_piv_snap_from + (g_piv_snap_to - g_piv_snap_from) * e;
+		}
+	}
+	if (g_tab_flinging) {
+		double dt = (g_fling_us > 0 && now_us > g_fling_us) ? (double)(now_us - g_fling_us) / 1000000.0 : 0.016;
+		if (dt < 0.001) dt = 0.001;
+		else if (dt > 0.05) dt = 0.05;
+		g_fling_us = now_us;
+		g_tab_scroll[g_piv_idx] += g_tab_vel_y[g_piv_idx] * dt;
+		struct ztd_lists_snap *snap = async_snap_acquire_lists();
+		double ms = max_scroll_for_count(tab_count_from_snap(snap, g_piv_idx));
+		async_snap_release_lists(snap);
+		if (g_tab_scroll[g_piv_idx] < 0.0) {
+			g_piv_squish = fmin(0.85, g_piv_squish + fabs(g_tab_vel_y[g_piv_idx]) / 2600.0);
+			g_tab_scroll[g_piv_idx] = 0.0;
+			g_tab_vel_y[g_piv_idx] = 0.0;
+			g_tab_flinging = false;
+			g_piv_squish_us = now_us;
+		} else if (g_tab_scroll[g_piv_idx] > ms) {
+			g_piv_squish = fmax(-0.85, g_piv_squish - fabs(g_tab_vel_y[g_piv_idx]) / 2600.0);
+			g_tab_scroll[g_piv_idx] = ms;
+			g_tab_vel_y[g_piv_idx] = 0.0;
+			g_tab_flinging = false;
+			g_piv_squish_us = now_us;
+		} else {
+			g_tab_vel_y[g_piv_idx] *= exp(-4.8 * dt);
+			if (fabs(g_tab_vel_y[g_piv_idx]) < 12.0) {
+				g_tab_vel_y[g_piv_idx] = 0.0;
+				g_tab_flinging = false;
+			}
+		}
+	}
+	if (!g_piv_dragging && fabs(g_piv_squish) > 0.002) {
+		double dt = (g_piv_squish_us > 0 && now_us > g_piv_squish_us) ? (double)(now_us - g_piv_squish_us) / 1000000.0 : 0.016;
+		if (dt < 0.001) dt = 0.001;
+		else if (dt > 0.05) dt = 0.05;
+		g_piv_squish_us = now_us;
+		double acc = -120.0 * g_piv_squish - 14.0 * g_piv_squish_vel;
+		g_piv_squish_vel += acc * dt;
+		g_piv_squish += g_piv_squish_vel * dt;
+		if (fabs(g_piv_squish) < 0.003 && fabs(g_piv_squish_vel) < 0.02) {
+			g_piv_squish = 0.0;
+			g_piv_squish_vel = 0.0;
+		}
+	}
+	if (g_press_row >= 0) {
+		g_press_val = ui_tilt_ease((double)g_press_start_us / 1000.0, (double)now_us / 1000.0, g_press_from, g_press_to);
+		if (fabs(g_press_val - g_press_to) <= 0.005 && g_press_to == 0.0) {
+			g_press_row = -1;
+			g_press_val = 0.0;
+		}
+	}
+	perf_mark_steady_scroll(g_tab_flinging || g_piv_dragging || g_piv_snapping);
+}
+
+static void start_piv_snap(int step) {
+	g_piv_snapping = true;
+	g_piv_snap_from = g_piv_offset;
+	g_piv_snap_step = step;
+	if (step > 0) g_piv_snap_to = -(double)zmc.width;
+	else if (step < 0) g_piv_snap_to = (double)zmc.width;
+	else g_piv_snap_to = 0.0;
+	g_piv_snap_start_us = platform_now_us();
+	perf_mark_steady_scroll(true);
+	ztd_frame_sync();
+}
+
+static void activate_piv_row(int tab, int row) {
+	struct ztd_lists_snap *snap = async_snap_acquire_lists();
+	if (!snap) return;
+
+	if (tab == 0 && row >= 0 && row < snap->n_dms && snap->dms) {
+		char cid[32], title[128];
+		snprintf(cid, sizeof(cid), "%s", snap->dms[row].id);
+		snprintf(title, sizeof(title), "%s", snap->dms[row].name[0] ? snap->dms[row].name : snap->dms[row].recipient_name);
+		async_snap_release_lists(snap);
+		zmc_haptic("click");
+		ui_chat_open(cid, title, true);
+		return;
+	}
+	if (tab == 1 && row >= 0 && row < snap->n_guilds && snap->guilds) {
+		snprintf(g_app.active_guild_id, sizeof(g_app.active_guild_id), "%s", snap->guilds[row].id);
+		snprintf(g_app.active_guild_name, sizeof(g_app.active_guild_name), "%s", snap->guilds[row].name);
+		async_snap_release_lists(snap);
+		zmc_haptic("click");
+		async_snap_set_active_guild(g_app.active_guild_id);
+		rest_fetch_guild_channels_async(g_app.active_guild_id);
+		ztd_nav_go(GPU_PAGE_GUILD_CHANNELS, 1);
+		return;
+	}
+	if (tab == 2 && row >= 0 && row < snap->n_friends && snap->friends && snap->dms) {
+		const char *fid = snap->friends[row].id;
+		char dm_id[32] = "";
+		char title[96] = "";
+		for (int i = 0; i < snap->n_dms; i++) {
+			if (strcmp(snap->dms[i].recipient_id, fid) == 0) {
+				snprintf(dm_id, sizeof(dm_id), "%s", snap->dms[i].id);
+				display_name_pick(snap->friends[row].global_name, snap->friends[row].username, title, sizeof(title));
+				break;
+			}
+		}
+		async_snap_release_lists(snap);
+		zmc_haptic("tap");
+		if (dm_id[0]) ui_chat_open(dm_id, title, true);
+		return;
+	}
+	async_snap_release_lists(snap);
 }
 
 bool ui_pivot_touch(int phase, int id, double x, double y, uint32_t time) {
-	(void)id; (void)time;
-	if (phase != 0) return false;
-	if (y < zmc.height - ZTD_BOTTOM_BAR_H) return false;
-	double set_cx = zmc.width - ZMC_MARGIN - 20;
-	double mnt_cx = set_cx - 48;
-	if (fabs(x - set_cx) <= 24) {
-		zmc_haptic("tap");
-		zmc_go(PAGE_SETTINGS, 1);
+	if (phase == 0 && y >= zmc.height - ZTD_BOTTOM_BAR_H) {
+		double set_cx = zmc.width - ZMC_MARGIN - 20.0;
+		double mnt_cx = set_cx - 48.0;
+		if (fabs(x - set_cx) <= 24.0) {
+			zmc_haptic("tap");
+			rest_fetch_my_profile_async();
+			ztd_nav_go(GPU_PAGE_SETTINGS, 1);
+			return true;
+		}
+		if (fabs(x - mnt_cx) <= 24.0) {
+			zmc_haptic("tap");
+			async_db_mentions_mark_read();
+			ztd_nav_go(GPU_PAGE_MENTIONS, 1);
+			return true;
+		}
 		return true;
 	}
-	if (fabs(x - mnt_cx) <= 24) {
-		zmc_haptic("tap");
-		store_mentions_mark_read();
-		zmc_go(PAGE_MENTIONS, 1);
+
+	if (phase == 0) {
+		g_tab_flinging = false;
+		if (g_piv_snapping) {
+			g_piv_snapping = false;
+			double live_off = g_piv_offset;
+			if (fabs(live_off) > zmc.width * 0.5) {
+				int s = live_off < 0.0 ? 1 : -1;
+				g_piv_idx = mod_pos(g_piv_idx + s, PIV_TAB_COUNT);
+				live_off += (s > 0 ? (double)zmc.width : -(double)zmc.width);
+			}
+			g_piv_offset = live_off;
+		}
+		g_piv_dragging = true;
+		g_piv_drag_id = id;
+		g_piv_axis = 0;
+		g_down_x = g_last_x = x;
+		g_down_y = g_last_y = y;
+		g_down_off = g_piv_offset;
+		g_down_scroll = g_tab_scroll[g_piv_idx];
+		g_vel_x = 0.0;
+		g_tab_vel_y[g_piv_idx] = 0.0;
+		g_piv_squish = 0.0;
+		g_piv_squish_vel = 0.0;
+		g_last_t = time;
+		g_moved = false;
+		if (y >= piv_header_h() && y < zmc.height - ZTD_BOTTOM_BAR_H) {
+			double ly = y - piv_header_h() + g_tab_scroll[g_piv_idx];
+			int row = (int)(ly / PIV_ROW_H);
+			struct ztd_lists_snap *snap = async_snap_acquire_lists();
+			int n = tab_count_from_snap(snap, g_piv_idx);
+			async_snap_release_lists(snap);
+			if (row >= 0 && row < n) {
+				g_press_row = row;
+				g_press_tab = g_piv_idx;
+				g_press_fx = fmax(0.0, fmin(1.0, x / fmax(1.0, (double)zmc.width)));
+				g_press_fy = fmax(0.0, fmin(1.0, fmod(ly, PIV_ROW_H) / PIV_ROW_H));
+				g_press_from = g_press_val;
+				g_press_to = 1.0;
+				g_press_start_us = platform_now_us();
+			}
+		}
+		perf_mark_steady_scroll(true);
+		ztd_frame_sync();
 		return true;
+	}
+
+	if (!g_piv_dragging || id != g_piv_drag_id) return true;
+	if (phase == 1) {
+		double dx = x - g_down_x;
+		double dy = y - g_down_y;
+		double dt_ms = (time > g_last_t) ? (double)(time - g_last_t) : 16.0;
+		if (dt_ms < 4.0) dt_ms = 4.0;
+		else if (dt_ms > 80.0) dt_ms = 80.0;
+		if (g_piv_axis == 0 && (fabs(dx) > 9.0 || fabs(dy) > 9.0)) {
+			g_moved = true;
+			g_piv_axis = (fabs(dx) >= fabs(dy) * 0.9 || g_down_y < piv_header_h()) ? 1 : 2;
+			if (g_press_row >= 0) {
+				g_press_from = g_press_val;
+				g_press_to = 0.0;
+				g_press_start_us = platform_now_us();
+			}
+		}
+		if (g_piv_axis == 1) {
+			double iv = ((x - g_last_x) / dt_ms) * 1000.0;
+			g_vel_x = g_vel_x * 0.35 + iv * 0.65;
+			double off = g_down_off + dx;
+			while (off <= -(double)zmc.width) {
+				g_piv_idx = mod_pos(g_piv_idx + 1, PIV_TAB_COUNT);
+				off += (double)zmc.width;
+				g_down_off += (double)zmc.width;
+			}
+			while (off >= (double)zmc.width) {
+				g_piv_idx = mod_pos(g_piv_idx - 1, PIV_TAB_COUNT);
+				off -= (double)zmc.width;
+				g_down_off -= (double)zmc.width;
+			}
+			g_piv_offset = off;
+			ztd_frame_sync();
+		} else if (g_piv_axis == 2) {
+			double iv = -((y - g_last_y) / dt_ms) * 1000.0;
+			g_tab_vel_y[g_piv_idx] = g_tab_vel_y[g_piv_idx] * 0.4 + iv * 0.6;
+			double s = g_down_scroll - dy;
+			struct ztd_lists_snap *snap = async_snap_acquire_lists();
+			double ms = max_scroll_for_count(tab_count_from_snap(snap, g_piv_idx));
+			async_snap_release_lists(snap);
+			if (s < 0.0) {
+				g_piv_squish = fmin(1.0, -s / 180.0);
+				s = 0.0;
+			} else if (s > ms) {
+				g_piv_squish = fmax(-1.0, -(s - ms) / 180.0);
+				s = ms;
+			} else {
+				g_piv_squish = 0.0;
+			}
+			g_tab_scroll[g_piv_idx] = s;
+			ztd_frame_sync();
+		}
+		g_last_x = x;
+		g_last_y = y;
+		g_last_t = time;
+		return true;
+	}
+
+	g_piv_dragging = false;
+	if (g_press_row >= 0) {
+		g_press_from = g_press_val;
+		g_press_to = 0.0;
+		g_press_start_us = platform_now_us();
+	}
+	if (fabs(g_piv_squish) > 0.002) {
+		g_piv_squish_us = platform_now_us();
+		g_piv_squish_vel = 0.0;
+	}
+	if (g_piv_axis == 1) {
+		double thr = zmc.width * 0.25;
+		int step = 0;
+		if (g_piv_offset < -thr || g_vel_x < -300.0) step = 1;
+		else if (g_piv_offset > thr || g_vel_x > 300.0) step = -1;
+		start_piv_snap(step);
+		return true;
+	}
+	if (g_piv_axis == 2 && fabs(g_tab_vel_y[g_piv_idx]) > 40.0) {
+		g_tab_flinging = true;
+		g_fling_us = platform_now_us();
+		perf_mark_steady_scroll(true);
+		ztd_frame_sync();
+		return true;
+	}
+	perf_mark_steady_scroll(false);
+	ztd_frame_sync();
+	if (phase == 2 && !g_moved) {
+		ensure_label_metrics();
+		if (g_down_y < piv_header_h()) {
+			if (g_down_x > ZMC_MARGIN + g_lbl_w[g_piv_idx] + 10.0) {
+				start_piv_snap(1);
+			}
+			return true;
+		}
+		double ly = g_down_y - piv_header_h() + g_tab_scroll[g_piv_idx];
+		int row = (int)(ly / PIV_ROW_H);
+		activate_piv_row(g_piv_idx, row);
 	}
 	return true;
 }
 
+void ui_pivot_on_enter(void) {
+	ztd_frame_sync();
+}
+
+void ui_pivot_on_leave(void) {
+	g_tab_flinging = false;
+	g_piv_snapping = false;
+	g_piv_dragging = false;
+	perf_mark_steady_scroll(false);
+}
+
 void ui_pivot_resized(void) {
-	g_bar_w = 0;
+	g_lbl_scale = 0;
+	g_lbl_cycle_w = 0.0;
+	ztd_frame_sync();
 }
 
-void ui_pivot_invalidate_overlay(void) {
-	g_bar_data_rev = 0;
-}
-
-void ui_pivot_activate(int action, int arg) {
-	if (action == ACT_OPEN_DM && arg >= 0 && arg < g_n_dms) {
-		zmc_haptic("click");
-		const struct ztd_channel *c = &g_dms[arg];
-		ui_chat_open(c->id, c->name[0] ? c->name : c->recipient_name, true);
-		return;
+bool ui_pivot_back(void) {
+	if (g_piv_idx != 0) {
+		ztd_pivot_set_tab(0);
+		ztd_frame_sync();
+		return true;
 	}
-	if (action == ACT_OPEN_GUILD && arg >= 0 && arg < g_n_guilds) {
-		zmc_haptic("click");
-		snprintf(g_app.active_guild_id, sizeof(g_app.active_guild_id), "%s", g_guilds[arg].id);
-		snprintf(g_app.active_guild_name, sizeof(g_app.active_guild_name), "%s", g_guilds[arg].name);
-		rest_fetch_guild_channels_async(g_app.active_guild_id);
-		zmc_go(PAGE_GUILD_CHANNELS, 1);
-		return;
-	}
-	if (action == ACT_OPEN_CHANNEL && arg >= 0 && arg < g_n_gchans) {
-		zmc_haptic("click");
-		char title[140];
-		snprintf(title, sizeof(title), "#%s", g_gchans[arg].name);
-		ui_chat_open(g_gchans[arg].id, title, false);
-		return;
-	}
-	if (action == ACT_OPEN_FRIEND && arg >= 0 && arg < g_n_friends) {
-		zmc_haptic("tap");
-		const char *fid = g_friends[arg].id;
-		for (int i = 0; i < g_n_dms; i++) {
-			if (strcmp(g_dms[i].recipient_id, fid) == 0) {
-				char title[96];
-				display_name_pick(g_friends[arg].global_name, g_friends[arg].username, title, sizeof(title));
-				ui_chat_open(g_dms[i].id, title, true);
-				return;
-			}
-		}
-		return;
-	}
-	if (action == ACT_OPEN_MENTION) {
-		struct ztd_mention items[64];
-		int n = store_get_mentions(items, 64);
-		if (arg >= 0 && arg < n) {
-			zmc_haptic("click");
-			ui_chat_open(items[arg].channel_id, items[arg].author_name, false);
-		}
-		return;
-	}
-	if (action == ACT_TOGGLE_THEME) {
-		zmc_haptic("tap");
-		struct ztd_config cfg = config_snapshot();
-		if (zmc.theme == ZMC_THEME_LIGHT) {
-			zmc.theme = ZMC_THEME_DARK;
-			snprintf(cfg.theme, sizeof(cfg.theme), "dark");
-		} else {
-			zmc.theme = ZMC_THEME_LIGHT;
-			snprintf(cfg.theme, sizeof(cfg.theme), "light");
-		}
-		config_set(&cfg);
-		ui_pivot_invalidate_overlay();
-		ui_chat_invalidate_overlay();
-		zmc_redraw();
-		return;
-	}
-	if (action == ACT_LOGOUT) {
-		zmc_haptic("heavy");
-		gateway_stop();
-		struct ztd_config cfg = config_snapshot();
-		config_clear_token(&cfg);
-		store_clear_all();
-		platform_clear_live_tile();
-		auth_qr_start();
-		zmc_go(PAGE_LOGIN, -1);
-	}
+	return false;
 }

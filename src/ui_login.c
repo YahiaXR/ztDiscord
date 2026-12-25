@@ -4,126 +4,151 @@
 #include <stdio.h>
 #include <string.h>
 
-static void draw_app_glyph(cairo_t *cr, double x, double y, double s) {
-	zmc_set_rgb(cr, zmc.accent);
-	cairo_rectangle(cr, x, y, s, s * 0.78);
-	cairo_fill(cr);
-	cairo_move_to(cr, x + s * 0.18, y + s * 0.78);
-	cairo_line_to(cr, x + s * 0.18, y + s);
-	cairo_line_to(cr, x + s * 0.44, y + s * 0.78);
-	cairo_close_path(cr);
-	cairo_fill(cr);
-	zmc_bg(cr);
-	cairo_rectangle(cr, x + s * 0.24, y + s * 0.28, s * 0.18, s * 0.18);
-	cairo_rectangle(cr, x + s * 0.58, y + s * 0.28, s * 0.18, s * 0.18);
-	cairo_fill(cr);
+static struct ztd_auth_snap g_snap;
+static bool g_btn_pressed = false;
+static int g_btn_id = -1;
+static double g_btn_x = 0.0, g_btn_y = 0.0, g_btn_w = 156.0, g_btn_h = 40.0;
+
+static void draw_app_glyph(double x, double y, double s, uint32_t acc, uint32_t bg) {
+	gpu_batch_rect(x, y, s, s * 0.78, acc, 1.0f);
+	gpu_batch_sdf_tri(x + s * 0.18, y + s * 0.78,
+		x + s * 0.18, y + s,
+		x + s * 0.44, y + s * 0.78, acc, 1.0f);
+	gpu_batch_rect(x + s * 0.24, y + s * 0.28, s * 0.18, s * 0.18, bg, 1.0f);
+	gpu_batch_rect(x + s * 0.58, y + s * 0.28, s * 0.18, s * 0.18, bg, 1.0f);
 }
 
-static void utf8_initial(const char *s, char out[8]) {
-	if (!s || !s[0]) {
-		out[0] = '?';
-		out[1] = '\0';
-		return;
-	}
-	unsigned char c = (unsigned char)s[0];
-	size_t n = 1;
-	if ((c & 0xE0) == 0xC0) n = 2;
-	else if ((c & 0xF0) == 0xE0) n = 3;
-	else if ((c & 0xF8) == 0xF0) n = 4;
-	size_t i = 0;
-	for (; i < n && s[i]; i++) out[i] = s[i];
-	out[i] = '\0';
-	if (i == 1 && out[0] >= 'a' && out[0] <= 'z') out[0] -= 32;
-}
+void ui_login_render(void) {
+	uint32_t bg = zmc_bg_color();
+	uint32_t fg = zmc_fg_color();
+	uint32_t acc = zmc.accent & 0xFFFFFFu;
+	uint32_t muted = (zmc.theme == ZMC_THEME_LIGHT) ? 0x666666u : 0x8F8F8Fu;
+	double w = zmc.width > 0 ? (double)zmc.width : 360.0;
+	double h = zmc.height > 0 ? (double)zmc.height : 800.0;
+	int scale = zmc.scale > 0 ? zmc.scale : 1;
 
-static void draw_placeholder_square(cairo_t *cr, double x, double y, double size, const char *name) {
-	zmc_set_rgb(cr, zmc.accent);
-	cairo_rectangle(cr, x, y, size, size);
-	cairo_fill(cr);
-	char init[8];
-	utf8_initial(name, init);
-	cairo_set_source_rgb(cr, 1, 1, 1);
-	zmc_text_centred(cr, init, FONT_SEMILIGHT, size * 0.45, x + size * 0.5, y + size * 0.22);
-}
+	gpu_text_draw_str("ZTDISCORD", ZTD_FONT_SEMIBOLD, 11.0, ZMC_MARGIN, 18.0, w - 80.0, true, fg, 1.0f);
+	gpu_text_draw_str("sign in", ZTD_FONT_LIGHT, 38.0, ZMC_MARGIN, 34.0, w - 80.0, true, fg, 1.0f);
+	draw_app_glyph(w - ZMC_MARGIN - 24.0, 20.0, 22.0, acc, bg);
 
-double ui_login_render(cairo_t *cr) {
-	double y = zmc_header(cr, "sign in");
-	draw_app_glyph(cr, zmc.width - ZMC_MARGIN - 24, 18, 22);
+	auth_qr_snapshot_into(&g_snap);
+	double y = (double)zmc_header_h() + 6.0;
+	double usable = w - 2.0 * ZMC_MARGIN;
+	double qr_box = fmin(usable - 24.0, fmin(280.0, h * 0.42));
+	double bx = floor((w - qr_box) * 0.5);
 
-	struct ztd_auth_snap snap = auth_qr_snapshot();
-	double usable = zmc.width - 2 * ZMC_MARGIN;
-	double qr_box = fmin(usable - 24, fmin(280.0, zmc.height * 0.42));
-	double bx = (zmc.width - qr_box) * 0.5;
+	gpu_text_draw_str_centred(g_snap.status[0] ? g_snap.status : "Connecting to Discord...",
+		ZTD_FONT_SEMILIGHT, 16.0, w * 0.5, y, fg, 1.0f);
+	y += 38.0;
 
-	zmc_fg(cr);
-	zmc_text_centred(cr, snap.status[0] ? snap.status : "Connecting to Discord...",
-		FONT_SEMILIGHT, 16, zmc.width * 0.5, y + 6);
-	y += 38;
+	gpu_batch_rect(bx, y, qr_box, qr_box, 0xFFFFFFu, 1.0f);
 
-	cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-	cairo_rectangle(cr, bx, y, qr_box, qr_box);
-	cairo_fill(cr);
-
-	if (snap.state == AUTH_QR_READY && snap.qr_width > 0 && snap.fingerprint_verified) {
+	if (g_snap.state == AUTH_QR_READY && g_snap.qr_width > 0 && g_snap.fingerprint_verified) {
 		int quiet = 3;
-		int total = snap.qr_width + quiet * 2;
-		double cell = qr_box / (double)total;
-		cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-		for (int ry = 0; ry < snap.qr_width; ry++) {
-			for (int rx = 0; rx < snap.qr_width; rx++) {
-				if (snap.qr_data[ry * snap.qr_width + rx]) {
-					double px = floor(bx + (rx + quiet) * cell);
-					double py = floor(y + (ry + quiet) * cell);
-					double pw = ceil(bx + (rx + quiet + 1) * cell) - px;
-					double ph = ceil(y + (ry + quiet + 1) * cell) - py;
-					cairo_rectangle(cr, px, py, pw, ph);
-				}
+		int qw = g_snap.qr_width;
+		int total = qw + quiet * 2;
+		double box_px = floor(qr_box * scale);
+		double cell_px = box_px / (double)total;
+		double inv = 1.0 / (double)scale;
+		for (int ry = 0; ry < qw; ry++) {
+			int rx = 0;
+			while (rx < qw) {
+				if (!g_snap.qr_data[ry * qw + rx]) { rx++; continue; }
+				int run_end = rx + 1;
+				while (run_end < qw && g_snap.qr_data[ry * qw + run_end]) run_end++;
+				double p0x = floor((rx + quiet) * cell_px);
+				double p1x = ceil((run_end + quiet) * cell_px);
+				double p0y = floor((ry + quiet) * cell_px);
+				double p1y = ceil((ry + quiet + 1) * cell_px);
+				gpu_batch_rect(bx + p0x * inv, y + p0y * inv,
+					(p1x - p0x) * inv, (p1y - p0y) * inv, 0x000000u, 1.0f);
+				rx = run_end;
 			}
 		}
-		cairo_fill(cr);
-	} else if (snap.state == AUTH_SCANNED) {
+	} else if (g_snap.state == AUTH_SCANNED) {
 		double asz = fmin(96.0, qr_box * 0.42);
 		double ax = bx + (qr_box - asz) * 0.5;
 		double ay = y + qr_box * 0.20;
-		if (!media_draw_avatar(cr, "avatars", snap.preview_id, snap.preview_avatar, ax, ay, asz)) {
-			draw_placeholder_square(cr, ax, ay, asz, snap.preview_name);
-		}
-		cairo_set_source_rgb(cr, 0.05, 0.05, 0.05);
-		zmc_text_centred(cr, snap.preview_name[0] ? snap.preview_name : "Discord User",
-			FONT_SEMIBOLD, 17, zmc.width * 0.5, ay + asz + 18);
-		cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
-		zmc_text_centred(cr, "Approve login on mobile", FONT_REGULAR, 13,
-			zmc.width * 0.5, ay + asz + 44);
+		ui_gpu_avatar("avatars", g_snap.preview_id, g_snap.preview_avatar,
+			g_snap.preview_name, ax, ay, asz, NULL, 0xFFFFFFu);
+		gpu_text_draw_str_centred(g_snap.preview_name[0] ? g_snap.preview_name : "Discord User",
+			ZTD_FONT_SEMIBOLD, 17.0, w * 0.5, ay + asz + 18.0, 0x0D0D0Du, 1.0f);
+		gpu_text_draw_str_centred("Approve login on mobile",
+			ZTD_FONT_REGULAR, 13.0, w * 0.5, ay + asz + 44.0, 0x595959u, 1.0f);
 	} else {
-		cairo_set_source_rgb(cr, 0.15, 0.15, 0.15);
-		zmc_text_centred(cr, snap.state == AUTH_ERROR || snap.state == AUTH_CANCELLED ? "!" : "...",
-			FONT_LIGHT, 48, zmc.width * 0.5, y + qr_box * 0.36);
+		const char *sym = (g_snap.state == AUTH_ERROR || g_snap.state == AUTH_CANCELLED) ? "!" : "...";
+		gpu_text_draw_str_centred(sym, ZTD_FONT_LIGHT, 48.0, w * 0.5, y + qr_box * 0.36, 0x262626u, 1.0f);
 	}
 
-	y += qr_box + 18;
+	y += qr_box + 18.0;
 
-	if (snap.fingerprint_verified && snap.fingerprint[0]) {
+	if (g_snap.fingerprint_verified && g_snap.fingerprint[0]) {
 		char fp_line[80];
-		snprintf(fp_line, sizeof(fp_line), "Verified key  %.12s...", snap.fingerprint);
-		zmc_set_rgb(cr, zmc.accent);
-		zmc_text_centred(cr, fp_line, FONT_MONO, 11.5, zmc.width * 0.5, y);
-		y += 22;
+		snprintf(fp_line, sizeof(fp_line), "Verified key  %.12s...", g_snap.fingerprint);
+		gpu_text_draw_str_centred(fp_line, ZTD_FONT_MONO, 11.5, w * 0.5, y, acc, 1.0f);
+		y += 22.0;
 	}
 
-	cairo_set_source_rgb(cr, 0.56, 0.56, 0.56);
-	zmc_text_centred(cr, "QR login only  •  Remote Auth v2  •  RSA-OAEP-256",
-		FONT_REGULAR, 11.5, zmc.width * 0.5, y);
-	y += 26;
+	gpu_text_draw_str_centred("QR login only  •  Remote Auth v2  •  RSA-OAEP-256",
+		ZTD_FONT_REGULAR, 11.5, w * 0.5, y, muted, 1.0f);
+	y += 28.0;
 
-	double bw = 156;
-	y = zmc_button(cr, (zmc.width - bw) * 0.5, y, bw, "refresh qr", ACT_QR_REFRESH, 0);
-	return y + 24;
+	g_btn_w = 156.0;
+	g_btn_h = 40.0;
+	g_btn_x = (w - g_btn_w) * 0.5;
+	g_btn_y = y;
+
+	if (g_btn_pressed) {
+		gpu_batch_rect(g_btn_x, g_btn_y, g_btn_w, g_btn_h, fg, 1.0f);
+		gpu_text_draw_str_centred("refresh qr", ZTD_FONT_SEMIBOLD, 14.5,
+			g_btn_x + g_btn_w * 0.5, g_btn_y + 10.0, bg, 1.0f);
+	} else {
+		gpu_batch_sdf_rect(g_btn_x, g_btn_y, g_btn_w, g_btn_h, 0.0, 2.0, fg, 1.0f);
+		gpu_text_draw_str_centred("refresh qr", ZTD_FONT_SEMIBOLD, 14.5,
+			g_btn_x + g_btn_w * 0.5, g_btn_y + 10.0, fg, 1.0f);
+	}
 }
 
-void ui_login_activate(int action, int arg) {
-	(void)arg;
-	if (action == ACT_QR_REFRESH) {
+bool ui_login_touch(int phase, int id, double x, double y, uint32_t time) {
+	(void)time;
+	bool inside = (x >= g_btn_x - 8.0 && x <= g_btn_x + g_btn_w + 8.0 &&
+	               y >= g_btn_y - 8.0 && y <= g_btn_y + g_btn_h + 8.0);
+	if (phase == 0) {
+		if (inside) {
+			g_btn_pressed = true;
+			g_btn_id = id;
+			zmc_present();
+			return true;
+		}
+		return false;
+	}
+	if (id != g_btn_id) return false;
+	if (phase == 1) {
+		if (g_btn_pressed != inside) {
+			g_btn_pressed = inside;
+			zmc_present();
+		}
+		return true;
+	}
+	bool fire = (phase == 2 && g_btn_pressed && inside);
+	g_btn_pressed = false;
+	g_btn_id = -1;
+	if (fire) {
 		zmc_haptic("tap");
 		auth_qr_restart();
 	}
+	zmc_present();
+	return true;
 }
+
+void ui_login_leave(void) {
+	g_btn_pressed = false;
+	g_btn_id = -1;
+	memset(&g_snap, 0, sizeof(g_snap));
+}
+
+bool ui_login_wants_frame(void) {
+	return false;
+}
+
+void ui_login_step_frame(void) {}

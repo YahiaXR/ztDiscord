@@ -2,9 +2,11 @@
 
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <curl/curl.h>
@@ -16,13 +18,26 @@
 #include <qrencode.h>
 
 static pthread_mutex_t g_auth_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_auth_cond;
+static bool g_cond_init = false;
 static struct ztd_auth_snap g_snap;
 static char g_done_token[256];
 static bool g_done_ready = false;
-static volatile bool g_stop = false;
-static volatile bool g_restart = false;
-static bool g_running = false;
+static _Atomic bool g_stop = false;
+static _Atomic bool g_restart = false;
+static _Atomic bool g_running = false;
+static bool g_thread_started = false;
 static pthread_t g_thread;
+
+static void ensure_cond_locked(void) {
+	if (g_cond_init) return;
+	pthread_condattr_t attr;
+	pthread_condattr_init(&attr);
+	pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+	pthread_cond_init(&g_auth_cond, &attr);
+	pthread_condattr_destroy(&attr);
+	g_cond_init = true;
+}
 
 static void set_state(enum ztd_auth_state st, const char *msg) {
 	pthread_mutex_lock(&g_auth_lock);
@@ -75,8 +90,8 @@ static void encode_qr_into_snap(const char *url, const char *fp) {
 		return;
 	}
 	pthread_mutex_lock(&g_auth_lock);
-	snprintf(g_snap.url, sizeof(g_snap.url), "%s", url);
-	snprintf(g_snap.fingerprint, sizeof(g_snap.fingerprint), "%s", fp);
+	snprintf(g_snap.url, sizeof(g_snap.url), "%.255s", url);
+	snprintf(g_snap.fingerprint, sizeof(g_snap.fingerprint), "%.127s", fp);
 	g_snap.fingerprint_verified = true;
 	g_snap.qr_width = qr->width;
 	for (int i = 0; i < qr->width * qr->width; i++) {
@@ -152,7 +167,7 @@ static bool handle_frame(CURL *curl, EVP_PKEY *pkey, const char *spki_b64, const
 			return false;
 		}
 		char url[256];
-		snprintf(url, sizeof(url), "https://discord.com/ra/%s", fp);
+		snprintf(url, sizeof(url), "https://discord.com/ra/%.200s", fp);
 		encode_qr_into_snap(url, fp);
 		if (g_app.log_perf) fprintf(stderr, "[auth_qr] fingerprint verified url=%s\n", url);
 		json_object_put(jr);
@@ -178,9 +193,9 @@ static bool handle_frame(CURL *curl, EVP_PKEY *pkey, const char *spki_b64, const
 				snprintf(g_snap.status, sizeof(g_snap.status), "Confirm login on your phone");
 				if (p1 && p2 && p3) {
 					*p1 = *p2 = *p3 = '\0';
-					snprintf(g_snap.preview_id, sizeof(g_snap.preview_id), "%s", copy);
-					snprintf(g_snap.preview_avatar, sizeof(g_snap.preview_avatar), "%s", p2 + 1);
-					snprintf(g_snap.preview_name, sizeof(g_snap.preview_name), "%s", p3 + 1);
+					snprintf(g_snap.preview_id, sizeof(g_snap.preview_id), "%.31s", copy);
+					snprintf(g_snap.preview_avatar, sizeof(g_snap.preview_avatar), "%.95s", p2 + 1);
+					snprintf(g_snap.preview_name, sizeof(g_snap.preview_name), "%.95s", p3 + 1);
 				}
 				pthread_mutex_unlock(&g_auth_lock);
 				OPENSSL_cleanse(plain, sizeof(plain));
@@ -215,10 +230,10 @@ static bool handle_frame(CURL *curl, EVP_PKEY *pkey, const char *spki_b64, const
 				if (rsa_oaep_sha256_decrypt(pkey, cipher, (size_t)clen, plain, &plen) && plen < sizeof(plain)) {
 					plain[plen] = '\0';
 					struct ztd_config cfg = config_snapshot();
-					snprintf(cfg.token, sizeof(cfg.token), "%s", (char *)plain);
+					snprintf(cfg.token, sizeof(cfg.token), "%.255s", (char *)plain);
 					config_save(&cfg);
 					pthread_mutex_lock(&g_auth_lock);
-					snprintf(g_done_token, sizeof(g_done_token), "%s", (char *)plain);
+					snprintf(g_done_token, sizeof(g_done_token), "%.255s", (char *)plain);
 					g_done_ready = true;
 					g_snap.state = AUTH_DONE;
 					snprintf(g_snap.status, sizeof(g_snap.status), "Signed in");
@@ -308,7 +323,8 @@ static void run_one_session(void) {
 	char frame_buf[8192];
 	size_t frame_len = 0;
 
-	while (!g_stop && !g_restart) {
+	while (!atomic_load_explicit(&g_stop, memory_order_acquire) &&
+	       !atomic_load_explicit(&g_restart, memory_order_acquire)) {
 		uint64_t now = platform_now_ms();
 		if (now >= next_hb) {
 			ws_send_json(curl, "{\"op\":\"heartbeat\"}");
@@ -328,7 +344,8 @@ static void run_one_session(void) {
 			continue;
 		}
 		if (rrc != CURLE_OK) {
-			if (!g_stop && !g_restart && !session_done) {
+			if (!atomic_load_explicit(&g_stop, memory_order_acquire) &&
+			    !atomic_load_explicit(&g_restart, memory_order_acquire) && !session_done) {
 				set_state(AUTH_ERROR, "Session closed — tap refresh QR");
 			}
 			break;
@@ -370,58 +387,95 @@ static void run_one_session(void) {
 
 static void *auth_thread(void *arg) {
 	(void)arg;
-	while (!g_stop) {
-		g_restart = false;
+	while (!atomic_load_explicit(&g_stop, memory_order_acquire)) {
+		atomic_store_explicit(&g_restart, false, memory_order_release);
 		run_one_session();
 		pthread_mutex_lock(&g_auth_lock);
+		ensure_cond_locked();
 		bool done = g_done_ready;
+		if (done || atomic_load_explicit(&g_stop, memory_order_acquire)) {
+			pthread_mutex_unlock(&g_auth_lock);
+			break;
+		}
+		while (!atomic_load_explicit(&g_stop, memory_order_acquire) &&
+		       !atomic_load_explicit(&g_restart, memory_order_acquire)) {
+			uint64_t wait_ms = platform_now_ms() + 1000;
+			struct timespec ts = { (time_t)(wait_ms / 1000ULL), (long)((wait_ms % 1000ULL) * 1000000ULL) };
+			pthread_cond_timedwait(&g_auth_cond, &g_auth_lock, &ts);
+		}
 		pthread_mutex_unlock(&g_auth_lock);
-		if (done || g_stop) break;
-		while (!g_stop && !g_restart) usleep(150000);
 	}
-	pthread_mutex_lock(&g_auth_lock);
-	g_running = false;
-	pthread_mutex_unlock(&g_auth_lock);
+	atomic_store_explicit(&g_running, false, memory_order_release);
 	return NULL;
 }
 
 void auth_qr_start(void) {
 	pthread_mutex_lock(&g_auth_lock);
-	if (g_running) {
+	ensure_cond_locked();
+	if (atomic_load_explicit(&g_running, memory_order_acquire)) {
 		pthread_mutex_unlock(&g_auth_lock);
 		return;
 	}
-	g_stop = false;
-	g_restart = false;
+	bool need_join = g_thread_started;
+	pthread_t old_th = g_thread;
+	g_thread_started = false;
+	pthread_mutex_unlock(&g_auth_lock);
+
+	if (need_join) pthread_join(old_th, NULL);
+
+	pthread_mutex_lock(&g_auth_lock);
+	if (atomic_load_explicit(&g_running, memory_order_acquire)) {
+		pthread_mutex_unlock(&g_auth_lock);
+		return;
+	}
+	atomic_store_explicit(&g_stop, false, memory_order_release);
+	atomic_store_explicit(&g_restart, false, memory_order_release);
 	g_done_ready = false;
 	memset(g_done_token, 0, sizeof(g_done_token));
+	atomic_store_explicit(&g_running, true, memory_order_release);
 	if (pthread_create(&g_thread, NULL, auth_thread, NULL) == 0) {
-		g_running = true;
+		g_thread_started = true;
+	} else {
+		atomic_store_explicit(&g_running, false, memory_order_release);
 	}
 	pthread_mutex_unlock(&g_auth_lock);
 }
 
 void auth_qr_stop(void) {
-	g_stop = true;
-	g_restart = true;
 	pthread_mutex_lock(&g_auth_lock);
-	bool r = g_running;
+	ensure_cond_locked();
+	atomic_store_explicit(&g_stop, true, memory_order_release);
+	atomic_store_explicit(&g_restart, true, memory_order_release);
+	pthread_cond_broadcast(&g_auth_cond);
+	bool need_join = g_thread_started;
+	pthread_t th = g_thread;
+	g_thread_started = false;
 	pthread_mutex_unlock(&g_auth_lock);
-	if (r) pthread_join(g_thread, NULL);
+	if (need_join) pthread_join(th, NULL);
 }
 
 void auth_qr_restart(void) {
 	pthread_mutex_lock(&g_auth_lock);
-	bool r = g_running;
+	ensure_cond_locked();
+	bool r = atomic_load_explicit(&g_running, memory_order_acquire);
+	if (r) {
+		atomic_store_explicit(&g_restart, true, memory_order_release);
+		pthread_cond_broadcast(&g_auth_cond);
+	}
 	pthread_mutex_unlock(&g_auth_lock);
-	if (r) g_restart = true;
-	else auth_qr_start();
+	if (!r) auth_qr_start();
+}
+
+void auth_qr_snapshot_into(struct ztd_auth_snap *out) {
+	if (!out) return;
+	pthread_mutex_lock(&g_auth_lock);
+	*out = g_snap;
+	pthread_mutex_unlock(&g_auth_lock);
 }
 
 struct ztd_auth_snap auth_qr_snapshot(void) {
-	pthread_mutex_lock(&g_auth_lock);
-	struct ztd_auth_snap s = g_snap;
-	pthread_mutex_unlock(&g_auth_lock);
+	struct ztd_auth_snap s;
+	auth_qr_snapshot_into(&s);
 	return s;
 }
 

@@ -8,11 +8,13 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <cairo.h>
 #include "zrnmetrocore.h"
+#include "perf.h"
+#include "gpu_batch.h"
+#include "gpu_text.h"
 
 #define ZTD_BOTTOM_BAR_H 60.0
-#define ZTD_COMPOSER_H 58.0
+#define ZTD_COMPOSER_H 61.0
 #define ZTD_CHAT_HDR_H 60.0
 #define ZTD_MAX_MSG_TEXT 2048
 #define ZTD_MAX_COMPOSER 1024
@@ -22,18 +24,16 @@
 
 #define ZTD_WEB_UA "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-enum ztd_page {
-	PAGE_LOGIN = 0,
-	PAGE_MESSAGES = 1,
-	PAGE_SERVERS = 2,
-	PAGE_FRIENDS = 3,
-	PAGE_GUILD_CHANNELS = 4,
-	PAGE_CHAT = 5,
-	PAGE_MENTIONS = 6,
-	PAGE_SETTINGS = 7,
-	PAGE_MEMBERS = 8,
-	PAGE_MEDIA = 9,
-	PAGE_FILE_PICKER = 10,
+enum ztd_gpu_page {
+	GPU_PAGE_LOGIN = 0,
+	GPU_PAGE_PIVOT = 1,
+	GPU_PAGE_CHAT = 2,
+	GPU_PAGE_GUILD_CHANNELS = 3,
+	GPU_PAGE_SETTINGS = 4,
+	GPU_PAGE_MENTIONS = 5,
+	GPU_PAGE_MEMBERS = 6,
+	GPU_PAGE_MEDIA = 7,
+	GPU_PAGE_FILE_PICKER = 8,
 };
 
 enum ztd_action {
@@ -56,6 +56,18 @@ enum ztd_action {
 	ACT_REPLY_CANCEL,
 	ACT_TOGGLE_THEME,
 	ACT_LOGOUT,
+	ACT_SETTINGS_EDIT_PROFILE,
+	ACT_SETTINGS_SAVE_PROFILE,
+	ACT_SETTINGS_CANCEL_EDIT,
+	ACT_SETTINGS_FIELD_NAME,
+	ACT_SETTINGS_FIELD_PRONOUNS,
+	ACT_SETTINGS_FIELD_BIO,
+	ACT_SETTINGS_STATUS_OPEN,
+	ACT_SETTINGS_STATUS_SET,
+	ACT_SETTINGS_CUSTOM_STATUS_OPEN,
+	ACT_SETTINGS_CUSTOM_STATUS_SAVE,
+	ACT_SETTINGS_CUSTOM_STATUS_CLEAR,
+	ACT_SETTINGS_CUSTOM_STATUS_FIELD,
 	ACT_REACT_PILL,
 	ACT_REACT_BOARD_CELL,
 	ACT_ATT_OPEN,
@@ -78,6 +90,10 @@ struct ztd_config {
 	char global_name[96];
 	char avatar[96];
 	char status[24];
+	char custom_status[160];
+	char bio[512];
+	char pronouns[64];
+	char clan_tag[16];
 	char accent[32];
 	char theme[16];
 	char session_id[128];
@@ -96,6 +112,7 @@ struct ztd_guild {
 struct ztd_channel {
 	char id[32];
 	char guild_id[32];
+	char parent_id[32];
 	int type;
 	char name[128];
 	char topic[256];
@@ -208,9 +225,9 @@ struct ztd_message {
 	char reply_preview[160];
 	uint64_t snowflake;
 	int flags;
-	char attachments_json[3072];
-	char stickers_json[512];
-	char reactions_json[2048];
+	char attachments_json[8192];
+	char stickers_json[1024];
+	char reactions_json[4096];
 };
 
 struct ztd_mention {
@@ -223,8 +240,9 @@ struct ztd_mention {
 };
 
 struct ztd_anim {
-	cairo_surface_t *atlas;
-	unsigned rev;
+	gpu_tex_t tex;
+	int w;
+	int h;
 	int frame_w;
 	int frame_h;
 	int cols;
@@ -265,6 +283,15 @@ struct ztd_typing {
 	uint64_t expires_ms;
 };
 
+enum ztd_chan_state {
+	CH_STATE_UNKNOWN = 0,
+	CH_STATE_LOADING,
+	CH_STATE_OK,
+	CH_STATE_EMPTY,
+	CH_STATE_FORBIDDEN,
+	CH_STATE_ERROR,
+};
+
 struct ztd_app_state {
 	char active_guild_id[32];
 	char active_guild_name[128];
@@ -279,6 +306,29 @@ struct ztd_app_state {
 
 extern struct ztd_app_state g_app;
 
+struct jscan_val {
+	const char *ptr;
+	size_t len;
+	char type;
+};
+
+const char *jscan_ws(const char *p, const char *end);
+const char *jscan_skip(const char *p, const char *end);
+bool jscan_obj_next(const char **p, const char *end, const char **key_out, size_t *klen_out, struct jscan_val *val_out);
+bool jscan_arr_next(const char **p, const char *end, struct jscan_val *val_out);
+size_t jscan_str_unescape(const struct jscan_val *v, char *out, size_t cap);
+int64_t jscan_i64(const struct jscan_val *v, int64_t def);
+double jscan_f64(const struct jscan_val *v, double def);
+bool jscan_bool(const struct jscan_val *v, bool def);
+size_t jscan_raw_copy(const struct jscan_val *v, char *out, size_t cap);
+static inline bool jscan_key_eq(const char *k, size_t klen, const char *lit) {
+	size_t n = 0;
+	while (lit[n]) n++;
+	if (klen != n) return false;
+	for (size_t i = 0; i < n; i++) if (k[i] != lit[i]) return false;
+	return true;
+}
+
 int platform_ensure_dir(const char *path, unsigned mode);
 void platform_config_path(char *out, size_t n);
 void platform_cache_dir(char *out, size_t n);
@@ -292,6 +342,8 @@ uint32_t platform_parse_accent(const char *val);
 void platform_notify(const char *title, const char *body, int unread_count);
 void platform_clear_live_tile(void);
 uint64_t platform_now_ms(void);
+uint64_t platform_now_us(void);
+int64_t platform_wall_ms(void);
 void platform_copy_text(const char *text);
 void platform_build_super_properties(char *out, size_t n);
 
@@ -302,6 +354,7 @@ bool platform_sha256(const uint8_t *in, size_t len, uint8_t out[32]);
 
 bool config_load(struct ztd_config *cfg);
 bool config_save(const struct ztd_config *cfg);
+void config_flush_now(void);
 void config_clear_token(struct ztd_config *cfg);
 struct ztd_config config_snapshot(void);
 void config_set(const struct ztd_config *cfg);
@@ -309,7 +362,13 @@ void config_set(const struct ztd_config *cfg);
 int store_init(int wake_fd);
 void store_close(void);
 void store_wake_ui(void);
+void store_begin_tx(void);
+void store_commit_tx(void);
 uint64_t store_revision(void);
+uint64_t store_list_revision(void);
+uint64_t store_msg_revision(void);
+uint64_t store_chan_msg_revision(const char *channel_id);
+uint64_t store_presence_revision(void);
 void store_bump_revision(void);
 void store_set_kv(const char *k, const char *v);
 bool store_get_kv(const char *k, char *out, size_t n);
@@ -347,6 +406,7 @@ int store_get_guilds(struct ztd_guild *out, int max);
 int store_get_guild_channels(const char *guild_id, struct ztd_channel *out, int max);
 int store_get_friends(struct ztd_user *out, int max);
 int store_get_messages(const char *channel_id, struct ztd_message *out, int max);
+int store_get_messages_window(const char *channel_id, uint64_t before_sf, struct ztd_message *out, int max);
 int store_get_mentions(struct ztd_mention *out, int max);
 bool store_get_user(const char *id, struct ztd_user *out);
 void store_set_typing(const char *channel_id, const char *user_id, const char *username);
@@ -359,28 +419,34 @@ int msg_parse_reactions(const char *json, struct ztd_reaction *out, int max);
 
 uint64_t snowflake_to_u64(const char *id);
 void format_msg_hhmm(const char *iso, const char *snowflake_id, char *out, size_t n);
+void format_snowflake_date(const char *snowflake_id, char *out, size_t n);
 void format_bytes(int64_t bytes, char *out, size_t n);
 void display_name_pick(const char *global_name, const char *username, char *out, size_t n);
 
 void media_init(void);
 void media_shutdown(void);
+void media_shutdown_gpu(void);
 int media_viewport_max_px(void);
-cairo_surface_t *media_avatar_get(const char *kind, const char *id, const char *hash);
-bool media_draw_avatar(cairo_t *cr, const char *kind, const char *id, const char *hash, double x, double y, double size);
-cairo_surface_t *media_image_get(const char *url, int max_px, unsigned *rev_out);
-cairo_surface_t *media_image_get_sync_path(const char *url, char *path_out, size_t path_n);
-bool media_anim_get(const char *url, int target_px, int max_frames, struct ztd_anim *out);
-bool media_anim_sticker_get(const struct ztd_sticker *stk, int target_px, struct ztd_anim *out);
-bool media_anim_rect(const struct ztd_anim *a, uint64_t now_ms, double *ox, double *oy, double *ow, double *oh);
-cairo_surface_t *media_local_thumb_get(const char *path, int max_px);
+gpu_tex_t media_avatar_tex(const char *kind, const char *id, const char *hash, float uv_out[4]);
+void ui_gpu_avatar(const char *kind, const char *id, const char *hash, const char *name,
+	double x, double y, double sz, const char *status_or_null, uint32_t bg_rgb);
+gpu_tex_t media_image_tex(const char *url, int max_px, int *w_out, int *h_out);
+gpu_tex_t media_local_thumb_tex(const char *path, int max_px, int *w_out, int *h_out);
+bool media_anim_tex(const char *url, int target_px, int max_frames, struct ztd_anim *out);
+bool media_anim_sticker_tex(const struct ztd_sticker *stk, int target_px, struct ztd_anim *out);
+bool media_anim_uv(const struct ztd_anim *a, uint64_t now_ms, float uv_out[4]);
 bool media_download_to_cache(const char *url, char *path_out, size_t path_n);
 bool media_save_to_downloads(const char *url_or_path, const char *filename, char *out_path, size_t out_n);
+void media_save_to_downloads_async(const char *url_or_path, const char *filename, void (*cb)(bool ok, const char *out_path));
+void media_evict_offscreen_anims(uint64_t active_frame_gen);
+void media_trim_idle(void);
 uint64_t media_revision(void);
 
 void auth_qr_start(void);
 void auth_qr_stop(void);
 void auth_qr_restart(void);
 struct ztd_auth_snap auth_qr_snapshot(void);
+void auth_qr_snapshot_into(struct ztd_auth_snap *out);
 bool auth_qr_poll_done(char *token_out, size_t n);
 
 void rest_init(void);
@@ -388,11 +454,16 @@ void rest_shutdown(void);
 void rest_url_encode(const char *src, char *out, size_t out_n);
 bool rest_remote_auth_login(const char *ticket, char *enc_token_out, size_t out_n);
 bool rest_fetch_me(void);
+bool rest_fetch_my_profile(void);
+bool rest_patch_me(const char *global_name, const char *bio, const char *pronouns, char *err_out, size_t err_n);
+bool rest_patch_custom_status(const char *status, const char *custom_text);
 bool rest_fetch_dms(void);
 bool rest_fetch_guilds(void);
 bool rest_fetch_guild_channels(const char *guild_id);
+bool rest_fetch_forum_threads(const char *guild_id, const char *channel_id);
 bool rest_fetch_relationships(void);
 bool rest_fetch_messages(const char *channel_id, const char *before_id, int limit);
+int rest_get_channel_state(const char *channel_id, char *msg_out, size_t msg_n);
 bool rest_send_message(const char *channel_id, const char *content, const char *reply_to_id);
 bool rest_send_message_ex(const char *channel_id, const char *content, const char *reply_to_id,
 	int flags, const struct ztd_pending_upload *atts, int n_atts, const char *const *sticker_ids, int n_stickers);
@@ -404,10 +475,12 @@ bool rest_fetch_sticker_packs(void);
 int rest_fetch_gifs_trending(struct ztd_gif_item *out, int max);
 int rest_fetch_gifs_search(const char *query, struct ztd_gif_item *out, int max);
 bool rest_upload_attachments_and_send(const char *channel_id, const char *content, const char *reply_to_id,
-	int flags, struct ztd_pending_upload *atts, int n_atts, void (*progress_cb)(int idx, double pct));
+	int flags, struct ztd_pending_upload *atts, int n_atts, void (*progress_cb)(int idx, double pct), char *err_out, size_t err_n);
 
 void rest_bootstrap_async(void);
+void rest_fetch_my_profile_async(void);
 void rest_fetch_guild_channels_async(const char *guild_id);
+void rest_fetch_forum_threads_async(const char *guild_id, const char *channel_id);
 void rest_fetch_messages_async(const char *channel_id);
 void rest_send_async(const char *channel_id, const char *content, const char *reply_to_id);
 void rest_send_sticker_async(const char *channel_id, const char *sticker_id, const char *reply_to_id);
@@ -418,56 +491,82 @@ void rest_reaction_async(const char *channel_id, const char *msg_id, const char 
 void gateway_start(void);
 void gateway_stop(void);
 bool gateway_is_connected(void);
+void gateway_send_presence(const char *status, const char *custom_text);
 
-double ui_login_render(cairo_t *cr);
-void ui_login_activate(int action, int arg);
+void ztd_frame_sync(void);
+void ztd_nav_go(enum ztd_gpu_page page, int dir);
+enum ztd_gpu_page ztd_nav_page(void);
+bool ztd_nav_in_transition(void);
+void ztd_pivot_set_tab(int tab);
+int ztd_pivot_get_tab(void);
+void ztd_set_keyboard(bool show, int osk_bottom_pt);
 
-double ui_pivot_render(cairo_t *cr, int page);
-void ui_pivot_activate(int action, int arg);
-void ui_pivot_overlay(int page);
+void ui_login_render(void);
+bool ui_login_touch(int phase, int id, double x, double y, uint32_t time);
+void ui_login_leave(void);
+bool ui_login_wants_frame(void);
+void ui_login_step_frame(void);
+
+void ui_pivot_render(void);
 bool ui_pivot_touch(int phase, int id, double x, double y, uint32_t time);
 void ui_pivot_resized(void);
-void ui_pivot_invalidate_overlay(void);
+void ui_pivot_on_enter(void);
+void ui_pivot_on_leave(void);
+bool ui_pivot_back(void);
+bool ui_pivot_wants_frame(void);
+void ui_pivot_step_frame(void);
 
 void ui_chat_open(const char *channel_id, const char *title, bool is_dm);
-double ui_chat_render(cairo_t *cr, int page);
-void ui_chat_activate(int action, int arg);
-bool ui_chat_hold(int action, int arg);
-void ui_chat_text(const char *typed);
-void ui_chat_overlay(int page);
+void ui_chat_render(void);
 bool ui_chat_touch(int phase, int id, double x, double y, uint32_t time);
+void ui_chat_text(const char *typed);
+bool ui_chat_is_typing(void);
 void ui_chat_resized(void);
 bool ui_chat_back(void);
-void ui_chat_invalidate_overlay(void);
 void ui_chat_insert_text(const char *s);
 void ui_chat_add_attachment(const char *local_path);
 void ui_chat_submit_voice(const char *ogg_path, double duration_secs, const char *waveform_b64);
 void ui_chat_upload_progress(int idx, double pct);
-void ui_chat_on_arrived(void);
-void ui_chat_leave(void);
+void ui_chat_set_toast(const char *msg);
+void ui_chat_on_enter(void);
+void ui_chat_on_leave(void);
+bool ui_chat_wants_frame(void);
+void ui_chat_step_frame(void);
 
 void ui_boards_open_emoji_composer(void);
 void ui_boards_open_emoji_react(const char *channel_id, const char *msg_id);
 void ui_boards_open_stickers(const char *channel_id, const char *reply_to_id);
 void ui_boards_open_gifs(const char *channel_id, const char *reply_to_id);
 void ui_boards_open_reaction_users(const char *channel_id, const char *msg_id, const struct ztd_reaction *r, bool burst);
-void ui_boards_activate(int action, int arg);
 void ui_boards_overlay(void);
 bool ui_boards_touch(int phase, int id, double x, double y, uint32_t time);
 void ui_boards_text(const char *typed);
 bool ui_boards_is_typing(void);
 bool ui_boards_back(void);
+bool ui_boards_covers_screen(void);
+bool ui_boards_wants_frame(void);
+void ui_boards_step_frame(void);
+
+void ui_secondary_render(enum ztd_gpu_page page);
+bool ui_secondary_touch(enum ztd_gpu_page page, int phase, int id, double x, double y, uint32_t time);
+void ui_secondary_text(enum ztd_gpu_page page, const char *typed);
+bool ui_secondary_is_typing(enum ztd_gpu_page page);
+bool ui_secondary_back(enum ztd_gpu_page page);
+void ui_secondary_on_enter(enum ztd_gpu_page page);
+void ui_secondary_on_leave(enum ztd_gpu_page page);
+bool ui_secondary_wants_frame(enum ztd_gpu_page page);
+void ui_secondary_step_frame(enum ztd_gpu_page page);
 
 void ui_media_open_image(const char *url, const char *filename);
 void ui_media_open_video(const char *url, const char *filename, double duration_secs);
 void ui_file_picker_open(void);
-double ui_media_render(cairo_t *cr, int page);
-void ui_media_activate(int action, int arg);
-void ui_media_overlay(int page);
-bool ui_media_touch(int phase, int id, double x, double y, uint32_t time);
+void ui_media_render(enum ztd_gpu_page page);
+bool ui_media_touch(enum ztd_gpu_page page, int phase, int id, double x, double y, uint32_t time);
 void ui_media_resized(void);
-bool ui_media_back(int page);
-void ui_media_leave(int page);
+bool ui_media_back(enum ztd_gpu_page page);
+void ui_media_on_leave(enum ztd_gpu_page page);
+bool ui_media_wants_frame(enum ztd_gpu_page page);
+void ui_media_step_frame(enum ztd_gpu_page page);
 
 void audio_msg_init(void);
 void audio_msg_shutdown(void);
@@ -477,7 +576,10 @@ bool audio_msg_is_playing(const char *msg_id, double *pos_out, double *dur_out);
 bool audio_msg_rec_start(void);
 bool audio_msg_rec_is_active(double *elapsed_out);
 bool audio_msg_rec_stop_and_encode(char *ogg_path_out, size_t path_n, double *dur_out, char *waveform_b64_out, size_t wf_n);
+void audio_msg_rec_stop_async(void (*cb)(bool ok, const char *ogg_path, double dur, const char *wf_b64));
 void audio_msg_rec_cancel(void);
 int audio_msg_decode_waveform(const char *b64, uint8_t out[256]);
+
+#include "async_snap.h"
 
 #endif
