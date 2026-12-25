@@ -233,6 +233,43 @@ cairo_surface_t *media_avatar_get(const char *kind, const char *id, const char *
 	return NULL;
 }
 
+bool media_draw_avatar(cairo_t *cr, const char *kind, const char *id, const char *hash, double x, double y, double size) {
+	if (!cr || !kind || !id || !id[0] || !hash || !hash[0]) return false;
+	char key[160];
+	snprintf(key, sizeof(key), "%s:%s:%s", kind, id, hash);
+
+	pthread_mutex_lock(&g_media_lock);
+	for (int i = 0; i < g_cache_n; i++) {
+		if (strcmp(g_cache[i].key, key) == 0) {
+			if (g_cache[i].surf) {
+				zmc_picture(cr, g_cache[i].surf, x, y, size);
+				pthread_mutex_unlock(&g_media_lock);
+				return true;
+			}
+			pthread_mutex_unlock(&g_media_lock);
+			return false;
+		}
+	}
+	if (g_cache_n < MAX_AVATAR_CACHE && g_q_count < MAX_AVATAR_QUEUE) {
+		struct avatar_entry *e = &g_cache[g_cache_n++];
+		snprintf(e->key, sizeof(e->key), "%s", key);
+		e->surf = NULL;
+		e->pending = true;
+		e->failed = false;
+
+		struct avatar_job *j = &g_queue[g_q_tail];
+		snprintf(j->kind, sizeof(j->kind), "%s", kind);
+		snprintf(j->id, sizeof(j->id), "%s", id);
+		snprintf(j->hash, sizeof(j->hash), "%s", hash);
+		snprintf(j->key, sizeof(j->key), "%s", key);
+		g_q_tail = (g_q_tail + 1) % MAX_AVATAR_QUEUE;
+		g_q_count++;
+		pthread_cond_signal(&g_media_cond);
+	}
+	pthread_mutex_unlock(&g_media_lock);
+	return false;
+}
+
 uint64_t media_revision(void) {
 	pthread_mutex_lock(&g_media_lock);
 	uint64_t r = g_media_rev;

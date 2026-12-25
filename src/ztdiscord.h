@@ -230,6 +230,7 @@ void display_name_pick(const char *global_name, const char *username, char *out,
 void media_init(void);
 void media_shutdown(void);
 cairo_surface_t *media_avatar_get(const char *kind, const char *id, const char *hash);
+bool media_draw_avatar(cairo_t *cr, const char *kind, const char *id, const char *hash, double x, double y, double size);
 uint64_t media_revision(void);
 
 void auth_qr_start(void);

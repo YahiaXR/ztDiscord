@@ -15,7 +15,7 @@ SYSROOT_FLAGS =
 WP = $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols)
 endif
 
-CFLAGS ?= -O2 -g0
+CFLAGS ?= -O2 -g -funwind-tables
 WARN = -std=c11 -Wall -Wno-unused-parameter
 
 XDG_XML = $(WP)/stable/xdg-shell/xdg-shell.xml
@@ -81,7 +81,7 @@ core/text-input-unstable-v3-protocol.c:
 
 ztdiscord: $(APP_SRCS) src/ztdiscord.h core/zrnmetrocore.h core/ztlivetile.h $(PROTO_HEADERS) $(CORE_SRCS)
 	$(CC) $(SYSROOT_FLAGS) $(CFLAGS) $(WARN) -Icore -Isrc $(PKG_CFLAGS) \
-		-o $@ $(APP_SRCS) $(CORE_SRCS) $(DM_WRAP_LDFLAGS) $(PKG_LIBS) -lm -lpthread
+		-o $@ $(APP_SRCS) $(CORE_SRCS) $(DM_WRAP_LDFLAGS) -rdynamic $(PKG_LIBS) -lm -lpthread
 
 deploy: ztdiscord
 	scp ztdiscord $(DEPLOY_HOST):$(PREFIX)/bin/ztdiscord.new && \

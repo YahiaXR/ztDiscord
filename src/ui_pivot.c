@@ -56,19 +56,32 @@ static void draw_app_glyph(cairo_t *cr, double x, double y, double s) {
 	cairo_fill(cr);
 }
 
-static void draw_avatar_box(cairo_t *cr, const char *kind, const char *id, const char *hash,
-                            const char *name, double x, double y, double sz) {
-	cairo_surface_t *surf = media_avatar_get(kind, id, hash);
-	if (surf) {
-		zmc_picture(cr, surf, x, y, sz);
+static void utf8_initial(const char *s, char out[8]) {
+	if (!s || !s[0]) {
+		out[0] = '#';
+		out[1] = '\0';
 		return;
 	}
+	unsigned char c = (unsigned char)s[0];
+	size_t n = 1;
+	if ((c & 0xE0) == 0xC0) n = 2;
+	else if ((c & 0xF0) == 0xE0) n = 3;
+	else if ((c & 0xF8) == 0xF0) n = 4;
+	size_t i = 0;
+	for (; i < n && s[i]; i++) out[i] = s[i];
+	out[i] = '\0';
+	if (i == 1 && out[0] >= 'a' && out[0] <= 'z') out[0] -= 32;
+}
+
+static void draw_avatar_box(cairo_t *cr, const char *kind, const char *id, const char *hash,
+                            const char *name, double x, double y, double sz) {
+	if (media_draw_avatar(cr, kind, id, hash, x, y, sz)) return;
 	if (zmc.theme == ZMC_THEME_LIGHT) cairo_set_source_rgb(cr, 0.84, 0.84, 0.84);
 	else cairo_set_source_rgb(cr, 0.18, 0.18, 0.18);
 	cairo_rectangle(cr, x, y, sz, sz);
 	cairo_fill(cr);
-	char init[2] = { (name && name[0]) ? name[0] : '#', '\0' };
-	if (init[0] >= 'a' && init[0] <= 'z') init[0] -= 32;
+	char init[8];
+	utf8_initial(name, init);
 	zmc_fg(cr);
 	zmc_text_centred(cr, init, FONT_SEMILIGHT, sz * 0.44, x + sz * 0.5, y + sz * 0.22);
 }
@@ -379,7 +392,9 @@ void ui_pivot_overlay(int page) {
 	if (!g_bar_surf || g_bar_w != zmc.width * (zmc.scale > 0 ? zmc.scale : 1) ||
 	    g_bar_scale != (zmc.scale > 0 ? zmc.scale : 1) ||
 	    g_bar_data_rev != drev || g_bar_accent != zmc.accent || g_bar_theme != zmc.theme) {
+		zmc_list_lock(true);
 		redraw_bottom_bar_surface();
+		zmc_list_lock(false);
 	}
 	if (!g_bar_surf) return;
 	double y0 = zmc.height - ZTD_BOTTOM_BAR_H;

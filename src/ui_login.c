@@ -19,12 +19,29 @@ static void draw_app_glyph(cairo_t *cr, double x, double y, double s) {
 	cairo_fill(cr);
 }
 
+static void utf8_initial(const char *s, char out[8]) {
+	if (!s || !s[0]) {
+		out[0] = '?';
+		out[1] = '\0';
+		return;
+	}
+	unsigned char c = (unsigned char)s[0];
+	size_t n = 1;
+	if ((c & 0xE0) == 0xC0) n = 2;
+	else if ((c & 0xF0) == 0xE0) n = 3;
+	else if ((c & 0xF8) == 0xF0) n = 4;
+	size_t i = 0;
+	for (; i < n && s[i]; i++) out[i] = s[i];
+	out[i] = '\0';
+	if (i == 1 && out[0] >= 'a' && out[0] <= 'z') out[0] -= 32;
+}
+
 static void draw_placeholder_square(cairo_t *cr, double x, double y, double size, const char *name) {
 	zmc_set_rgb(cr, zmc.accent);
 	cairo_rectangle(cr, x, y, size, size);
 	cairo_fill(cr);
-	char init[2] = { (name && name[0]) ? name[0] : '?', '\0' };
-	if (init[0] >= 'a' && init[0] <= 'z') init[0] -= 32;
+	char init[8];
+	utf8_initial(name, init);
 	cairo_set_source_rgb(cr, 1, 1, 1);
 	zmc_text_centred(cr, init, FONT_SEMILIGHT, size * 0.45, x + size * 0.5, y + size * 0.22);
 }
@@ -68,9 +85,9 @@ double ui_login_render(cairo_t *cr) {
 		double asz = fmin(96.0, qr_box * 0.42);
 		double ax = bx + (qr_box - asz) * 0.5;
 		double ay = y + qr_box * 0.20;
-		cairo_surface_t *av = media_avatar_get("avatars", snap.preview_id, snap.preview_avatar);
-		if (av) zmc_picture(cr, av, ax, ay, asz);
-		else draw_placeholder_square(cr, ax, ay, asz, snap.preview_name);
+		if (!media_draw_avatar(cr, "avatars", snap.preview_id, snap.preview_avatar, ax, ay, asz)) {
+			draw_placeholder_square(cr, ax, ay, asz, snap.preview_name);
+		}
 		cairo_set_source_rgb(cr, 0.05, 0.05, 0.05);
 		zmc_text_centred(cr, snap.preview_name[0] ? snap.preview_name : "Discord User",
 			FONT_SEMIBOLD, 17, zmc.width * 0.5, ay + asz + 18);

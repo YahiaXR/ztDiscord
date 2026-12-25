@@ -1,6 +1,8 @@
 #include "ztdiscord.h"
 
+#include <execinfo.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +12,24 @@
 
 struct ztd_app_state g_app;
 static int g_wake_pipe[2] = { -1, -1 };
+static char g_crash_path[544];
+
+static void crash_handler(int sig, siginfo_t *info, void *uctx) {
+	(void)uctx;
+	int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0) {
+		char hdr[128];
+		int n = snprintf(hdr, sizeof(hdr), "sig=%d code=%d addr=%p page=%d\n",
+			sig, info ? info->si_code : 0, info ? info->si_addr : NULL, zmc.page);
+		if (n > 0) (void)!write(fd, hdr, (size_t)n);
+		void *bt[32];
+		int frames = backtrace(bt, 32);
+		backtrace_symbols_fd(bt, frames, fd);
+		close(fd);
+	}
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
 
 static void pipe_ready(int fd, void *data) {
 	(void)data;
@@ -161,6 +181,15 @@ int main(int argc, char **argv) {
 	if (pipe2(g_wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
 		g_wake_pipe[0] = g_wake_pipe[1] = -1;
 	}
+	char cdir[480];
+	platform_cache_dir(cdir, sizeof(cdir));
+	snprintf(g_crash_path, sizeof(g_crash_path), "%s/crash.log", cdir);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = crash_handler;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGABRT, &sa, NULL);
 	store_init(g_wake_pipe[1]);
 	media_init();
 	rest_init();

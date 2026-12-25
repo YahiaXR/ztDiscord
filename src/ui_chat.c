@@ -315,7 +315,9 @@ void ui_chat_overlay(int page) {
 	if (!g_hdr_surf || g_hdr_w != zmc.width * scale || g_hdr_scale != scale ||
 	    g_hdr_theme != zmc.theme || g_hdr_accent != zmc.accent ||
 	    strcmp(g_hdr_title, g_app.active_channel_title) != 0) {
+		zmc_list_lock(true);
 		redraw_hdr_surface();
+		zmc_list_lock(false);
 	}
 	if (g_hdr_surf) {
 		double hc[4][3] = {
@@ -340,7 +342,9 @@ void ui_chat_overlay(int page) {
 	    strcmp(g_comp_text_cache, g_composer) != 0 ||
 	    strcmp(g_comp_mode_cache, mode) != 0 ||
 	    strcmp(g_comp_typing_cache, typing) != 0) {
+		zmc_list_lock(true);
 		redraw_composer_surface(typing, mode);
+		zmc_list_lock(false);
 	}
 	if (g_comp_surf) {
 		double y0 = zmc.height - ch;
