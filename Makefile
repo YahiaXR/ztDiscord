@@ -22,7 +22,7 @@ XDG_XML = $(WP)/stable/xdg-shell/xdg-shell.xml
 VP_XML = $(WP)/stable/viewporter/viewporter.xml
 TI_XML = $(WP)/unstable/text-input/text-input-unstable-v3.xml
 
-PKGS = xkbcommon wayland-client wayland-egl egl glesv2 cairo pangocairo gdk-pixbuf-2.0 libcurl json-c sqlite3 openssl zlib libqrencode dbus-1
+PKGS = xkbcommon wayland-client wayland-egl egl glesv2 cairo pangocairo gdk-pixbuf-2.0 libcurl json-c sqlite3 openssl zlib libqrencode dbus-1 libwebp libwebpdemux libavcodec libavformat libavutil libswscale libswresample libpipewire-0.3 opus ogg
 
 PROTO_HEADERS = \
 	core/xdg-shell-client-protocol.h \
@@ -52,12 +52,23 @@ APP_SRCS = \
 	src/gateway.c \
 	src/ui_login.c \
 	src/ui_pivot.c \
-	src/ui_chat.c
+	src/ui_chat.c \
+	src/ui_boards.c \
+	src/ui_media.c \
+	src/audio_msg.c
 
 DM_WRAP_LDFLAGS = -Wl,--wrap=cairo_fill,--wrap=cairo_fill_preserve,--wrap=cairo_stroke,--wrap=cairo_stroke_preserve,--wrap=cairo_paint
 
 PKG_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(PKGS))
 PKG_LIBS := $(shell $(PKG_CONFIG) --libs $(PKGS))
+
+ifneq ($(wildcard $(SYSROOT)/usr/local/lib/librlottie.a),)
+RLOTTIE_CFLAGS = -DHAVE_RLOTTIE=1 -I$(SYSROOT)/usr/local/include
+RLOTTIE_LIBS = $(SYSROOT)/usr/local/lib/librlottie.a -lstdc++
+else
+RLOTTIE_CFLAGS =
+RLOTTIE_LIBS =
+endif
 
 all: ztdiscord
 
@@ -80,8 +91,8 @@ core/text-input-unstable-v3-protocol.c:
 	wayland-scanner private-code $(TI_XML) $@
 
 ztdiscord: $(APP_SRCS) src/ztdiscord.h core/zrnmetrocore.h core/ztlivetile.h $(PROTO_HEADERS) $(CORE_SRCS)
-	$(CC) $(SYSROOT_FLAGS) $(CFLAGS) $(WARN) -Icore -Isrc $(PKG_CFLAGS) \
-		-o $@ $(APP_SRCS) $(CORE_SRCS) $(DM_WRAP_LDFLAGS) -rdynamic $(PKG_LIBS) -lm -lpthread
+	$(CC) $(SYSROOT_FLAGS) $(CFLAGS) $(WARN) -Icore -Isrc $(PKG_CFLAGS) $(RLOTTIE_CFLAGS) \
+		-o $@ $(APP_SRCS) $(CORE_SRCS) $(DM_WRAP_LDFLAGS) -rdynamic $(PKG_LIBS) $(RLOTTIE_LIBS) -lm -lpthread
 
 deploy: ztdiscord
 	scp ztdiscord $(DEPLOY_HOST):$(PREFIX)/bin/ztdiscord.new && \

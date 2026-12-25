@@ -60,12 +60,15 @@ static void pipe_ready(int fd, void *data) {
 
 static double render(cairo_t *cr, int page) {
 	if (page == PAGE_LOGIN) return ui_login_render(cr);
+	if (page == PAGE_MEDIA || page == PAGE_FILE_PICKER) return ui_media_render(cr, page);
 	if (page == PAGE_CHAT || page == PAGE_MEMBERS) return ui_chat_render(cr, page);
 	return ui_pivot_render(cr, page);
 }
 
 static void activate(int action, int arg) {
+	if (action == ACT_BOARD_CELL) { ui_boards_activate(action, arg); return; }
 	if (zmc.page == PAGE_LOGIN) ui_login_activate(action, arg);
+	else if (zmc.page == PAGE_MEDIA || zmc.page == PAGE_FILE_PICKER) ui_media_activate(action, arg);
 	else if (zmc.page == PAGE_CHAT || zmc.page == PAGE_MEMBERS) ui_chat_activate(action, arg);
 	else ui_pivot_activate(action, arg);
 }
@@ -76,16 +79,21 @@ static bool hold(int action, int arg) {
 }
 
 static void on_text(const char *typed) {
+	if (ui_boards_is_typing()) { ui_boards_text(typed); return; }
 	if (zmc.page == PAGE_CHAT) ui_chat_text(typed);
 }
 
 static void overlay(int page) {
 	if (page == PAGE_CHAT) ui_chat_overlay(page);
+	else if (page == PAGE_MEDIA || page == PAGE_FILE_PICKER) ui_media_overlay(page);
 	else ui_pivot_overlay(page);
+	ui_boards_overlay();
 }
 
 static bool on_touch(int phase, int id, double x, double y, uint32_t time) {
+	if (ui_boards_touch(phase, id, x, y, time)) return true;
 	if (zmc.page == PAGE_CHAT) return ui_chat_touch(phase, id, x, y, time);
+	if (zmc.page == PAGE_MEDIA) return ui_media_touch(phase, id, x, y, time);
 	if (zmc.page == PAGE_MESSAGES || zmc.page == PAGE_SERVERS ||
 	    zmc.page == PAGE_FRIENDS || zmc.page == PAGE_GUILD_CHANNELS) {
 		return ui_pivot_touch(phase, id, x, y, time);
@@ -96,20 +104,26 @@ static bool on_touch(int phase, int id, double x, double y, uint32_t time) {
 static void on_resized(void) {
 	ui_pivot_resized();
 	ui_chat_resized();
+	ui_media_resized();
 }
 
 static void on_arrived(int page) {
 	if (page == PAGE_MESSAGES || page == PAGE_SERVERS || page == PAGE_FRIENDS) {
 		zmc_pivot_changed();
 	}
-	if (page == PAGE_CHAT && g_app.force_scroll_end) {
-		g_app.force_scroll_end = false;
-		zmc_scroll_end();
+	if (page == PAGE_CHAT) {
+		ui_chat_on_arrived();
+		if (g_app.force_scroll_end) {
+			g_app.force_scroll_end = false;
+			zmc_scroll_end();
+		}
 	}
 }
 
 static bool on_back(void) {
+	if (ui_boards_back()) return true;
 	if (zmc.page == PAGE_LOGIN) return false;
+	if (zmc.page == PAGE_MEDIA || zmc.page == PAGE_FILE_PICKER) return ui_media_back(zmc.page);
 	if (zmc.page == PAGE_CHAT) return ui_chat_back();
 	if (zmc.page == PAGE_MEMBERS) {
 		zmc_go(PAGE_CHAT, -1);
@@ -192,6 +206,7 @@ int main(int argc, char **argv) {
 	sigaction(SIGABRT, &sa, NULL);
 	store_init(g_wake_pipe[1]);
 	media_init();
+	audio_msg_init();
 	rest_init();
 
 	if (render_page >= 0 && render_out) {
@@ -223,6 +238,7 @@ int main(int argc, char **argv) {
 
 	auth_qr_stop();
 	gateway_stop();
+	audio_msg_shutdown();
 	media_shutdown();
 	rest_shutdown();
 	store_close();

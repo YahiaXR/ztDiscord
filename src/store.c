@@ -7,6 +7,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sqlite3.h>
+#include <json-c/json.h>
 
 static pthread_mutex_t g_db_lock = PTHREAD_MUTEX_INITIALIZER;
 static sqlite3 *g_db = NULL;
@@ -113,10 +114,27 @@ int store_init(int wake_fd) {
 		"  reply_preview TEXT, snowflake INT);"
 		"CREATE INDEX IF NOT EXISTS idx_msg_chan ON messages(channel_id, snowflake);"
 		"CREATE TABLE IF NOT EXISTS mentions ("
-		"  id TEXT PRIMARY KEY, channel_id TEXT, author_name TEXT, content TEXT, timestamp TEXT, read INT DEFAULT 0);";
+		"  id TEXT PRIMARY KEY, channel_id TEXT, author_name TEXT, content TEXT, timestamp TEXT, read INT DEFAULT 0);"
+		"CREATE TABLE IF NOT EXISTS guild_emojis ("
+		"  id TEXT PRIMARY KEY, guild_id TEXT, name TEXT, animated INT DEFAULT 0);"
+		"CREATE TABLE IF NOT EXISTS stickers ("
+		"  id TEXT PRIMARY KEY, guild_id TEXT, name TEXT, description TEXT, format_type INT DEFAULT 1);"
+		"CREATE TABLE IF NOT EXISTS recent_emojis ("
+		"  emoji_key TEXT PRIMARY KEY, display TEXT, emoji_id TEXT, animated INT DEFAULT 0, last_used INT DEFAULT 0);";
 	char *err = NULL;
 	sqlite3_exec(g_db, schema, NULL, NULL, &err);
 	if (err) sqlite3_free(err);
+	const char *alters[4] = {
+		"ALTER TABLE messages ADD COLUMN flags INT DEFAULT 0;",
+		"ALTER TABLE messages ADD COLUMN attachments_json TEXT DEFAULT '';",
+		"ALTER TABLE messages ADD COLUMN stickers_json TEXT DEFAULT '';",
+		"ALTER TABLE messages ADD COLUMN reactions_json TEXT DEFAULT '';",
+	};
+	for (int i = 0; i < 4; i++) {
+		char *ae = NULL;
+		sqlite3_exec(g_db, alters[i], NULL, NULL, &ae);
+		if (ae) sqlite3_free(ae);
+	}
 	pthread_mutex_unlock(&g_db_lock);
 	return 0;
 }
@@ -245,8 +263,8 @@ void store_upsert_message(const struct ztd_message *m) {
 	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
 	sqlite3_stmt *st = NULL;
 	const char *sql =
-		"INSERT OR REPLACE INTO messages(id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake) "
-		"VALUES(?,?,?,?,?,?,?,?,?,?,?,?)";
+		"INSERT OR REPLACE INTO messages(id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake,flags,attachments_json,stickers_json,reactions_json) "
+		"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
 	if (sqlite3_prepare_v2(g_db, sql, -1, &st, NULL) == SQLITE_OK) {
 		int64_t sf = (int64_t)(m->snowflake ? m->snowflake : snowflake_to_u64(m->id));
 		sqlite3_bind_text(st, 1, m->id, -1, SQLITE_TRANSIENT);
@@ -261,6 +279,10 @@ void store_upsert_message(const struct ztd_message *m) {
 		sqlite3_bind_text(st, 10, m->reply_author, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_text(st, 11, m->reply_preview, -1, SQLITE_TRANSIENT);
 		sqlite3_bind_int64(st, 12, sf);
+		sqlite3_bind_int(st, 13, m->flags);
+		sqlite3_bind_text(st, 14, m->attachments_json, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 15, m->stickers_json, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 16, m->reactions_json, -1, SQLITE_TRANSIENT);
 		sqlite3_step(st);
 		sqlite3_finalize(st);
 		g_rev++;
@@ -496,7 +518,7 @@ int store_get_messages(const char *channel_id, struct ztd_message *out, int max)
 	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return 0; }
 	sqlite3_stmt *st = NULL;
 	const char *sql =
-		"SELECT id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake FROM ("
+		"SELECT id,channel_id,author_id,author_name,author_avatar,content,timestamp,edited_at,reply_to_id,reply_author,reply_preview,snowflake,flags,attachments_json,stickers_json,reactions_json FROM ("
 		"  SELECT * FROM messages WHERE channel_id=? ORDER BY snowflake DESC LIMIT ?"
 		") ORDER BY snowflake ASC";
 	if (sqlite3_prepare_v2(g_db, sql, -1, &st, NULL) == SQLITE_OK) {
@@ -517,6 +539,10 @@ int store_get_messages(const char *channel_id, struct ztd_message *out, int max)
 			copy_col(st, 9, m->reply_author, sizeof(m->reply_author));
 			copy_col(st, 10, m->reply_preview, sizeof(m->reply_preview));
 			m->snowflake = (uint64_t)sqlite3_column_int64(st, 11);
+			m->flags = sqlite3_column_int(st, 12);
+			copy_col(st, 13, m->attachments_json, sizeof(m->attachments_json));
+			copy_col(st, 14, m->stickers_json, sizeof(m->stickers_json));
+			copy_col(st, 15, m->reactions_json, sizeof(m->reactions_json));
 		}
 		sqlite3_finalize(st);
 	}
@@ -619,4 +645,426 @@ void store_clear_all(void) {
 		g_rev++;
 	}
 	pthread_mutex_unlock(&g_db_lock);
+}
+
+void format_bytes(int64_t bytes, char *out, size_t n) {
+	if (bytes >= 1024LL * 1024LL) snprintf(out, n, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+	else if (bytes >= 1024LL) snprintf(out, n, "%.1f KB", (double)bytes / 1024.0);
+	else snprintf(out, n, "%lld B", (long long)bytes);
+}
+
+static const char *sjstr(json_object *o, const char *k) {
+	json_object *v = NULL;
+	if (!o || !json_object_object_get_ex(o, k, &v) || json_object_is_type(v, json_type_null)) return "";
+	const char *s = json_object_get_string(v);
+	return s ? s : "";
+}
+
+int msg_parse_attachments(const char *json, struct ztd_attachment *out, int max) {
+	if (!json || !json[0] || !out || max <= 0) return 0;
+	json_object *arr = json_tokener_parse(json);
+	if (!arr || !json_object_is_type(arr, json_type_array)) { if (arr) json_object_put(arr); return 0; }
+	int len = (int)json_object_array_length(arr);
+	int n = 0;
+	for (int i = 0; i < len && n < max; i++) {
+		json_object *o = json_object_array_get_idx(arr, i);
+		struct ztd_attachment *a = &out[n++];
+		memset(a, 0, sizeof(*a));
+		snprintf(a->id, sizeof(a->id), "%s", sjstr(o, "id"));
+		snprintf(a->filename, sizeof(a->filename), "%s", sjstr(o, "filename"));
+		snprintf(a->content_type, sizeof(a->content_type), "%s", sjstr(o, "content_type"));
+		snprintf(a->url, sizeof(a->url), "%s", sjstr(o, "url"));
+		snprintf(a->proxy_url, sizeof(a->proxy_url), "%s", sjstr(o, "proxy_url"));
+		json_object *v = NULL;
+		if (json_object_object_get_ex(o, "size", &v)) a->size = json_object_get_int64(v);
+		if (json_object_object_get_ex(o, "width", &v)) a->width = json_object_get_int(v);
+		if (json_object_object_get_ex(o, "height", &v)) a->height = json_object_get_int(v);
+		if (json_object_object_get_ex(o, "duration_secs", &v)) a->duration_secs = json_object_get_double(v);
+		snprintf(a->waveform_b64, sizeof(a->waveform_b64), "%s", sjstr(o, "waveform"));
+	}
+	json_object_put(arr);
+	return n;
+}
+
+int msg_parse_stickers(const char *json, struct ztd_sticker *out, int max) {
+	if (!json || !json[0] || !out || max <= 0) return 0;
+	json_object *arr = json_tokener_parse(json);
+	if (!arr || !json_object_is_type(arr, json_type_array)) { if (arr) json_object_put(arr); return 0; }
+	int len = (int)json_object_array_length(arr);
+	int n = 0;
+	for (int i = 0; i < len && n < max; i++) {
+		json_object *o = json_object_array_get_idx(arr, i);
+		struct ztd_sticker *s = &out[n++];
+		memset(s, 0, sizeof(*s));
+		snprintf(s->id, sizeof(s->id), "%s", sjstr(o, "id"));
+		snprintf(s->name, sizeof(s->name), "%s", sjstr(o, "name"));
+		json_object *v = NULL;
+		if (json_object_object_get_ex(o, "format_type", &v)) s->format_type = json_object_get_int(v);
+		else s->format_type = 1;
+	}
+	json_object_put(arr);
+	return n;
+}
+
+int msg_parse_reactions(const char *json, struct ztd_reaction *out, int max) {
+	if (!json || !json[0] || !out || max <= 0) return 0;
+	json_object *arr = json_tokener_parse(json);
+	if (!arr || !json_object_is_type(arr, json_type_array)) { if (arr) json_object_put(arr); return 0; }
+	int len = (int)json_object_array_length(arr);
+	int n = 0;
+	for (int i = 0; i < len && n < max; i++) {
+		json_object *o = json_object_array_get_idx(arr, i);
+		struct ztd_reaction *r = &out[n++];
+		memset(r, 0, sizeof(*r));
+		json_object *em = NULL;
+		if (json_object_object_get_ex(o, "emoji", &em)) {
+			snprintf(r->id, sizeof(r->id), "%s", sjstr(em, "id"));
+			snprintf(r->name, sizeof(r->name), "%s", sjstr(em, "name"));
+			json_object *an = NULL;
+			if (json_object_object_get_ex(em, "animated", &an)) r->animated = json_object_get_boolean(an) ? 1 : 0;
+		}
+		if (r->id[0]) snprintf(r->key, sizeof(r->key), "%s:%s", r->name, r->id);
+		else snprintf(r->key, sizeof(r->key), "%s", r->name);
+		json_object *v = NULL;
+		if (json_object_object_get_ex(o, "count", &v)) r->count = json_object_get_int(v);
+		if (json_object_object_get_ex(o, "me", &v)) r->me = json_object_get_boolean(v) ? 1 : 0;
+		if (json_object_object_get_ex(o, "me_burst", &v)) r->me_burst = json_object_get_boolean(v) ? 1 : 0;
+		json_object *cd = NULL;
+		if (json_object_object_get_ex(o, "count_details", &cd)) {
+			if (json_object_object_get_ex(cd, "normal", &v)) r->count_normal = json_object_get_int(v);
+			if (json_object_object_get_ex(cd, "burst", &v)) r->count_burst = json_object_get_int(v);
+		} else {
+			r->count_normal = r->count;
+		}
+	}
+	json_object_put(arr);
+	return n;
+}
+
+void store_upsert_emoji(const struct ztd_emoji *e) {
+	if (!e || !e->id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "INSERT OR REPLACE INTO guild_emojis(id,guild_id,name,animated) VALUES(?,?,?,?)", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(st, 1, e->id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 2, e->guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 3, e->name, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 4, e->animated);
+		sqlite3_step(st);
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+void store_clear_guild_emojis(const char *guild_id) {
+	if (!guild_id || !guild_id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "DELETE FROM guild_emojis WHERE guild_id=?", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(st);
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+int store_get_guild_emojis(const char *guild_id, struct ztd_emoji *out, int max) {
+	int n = 0;
+	if (!guild_id || !guild_id[0]) return 0;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return 0; }
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "SELECT id,guild_id,name,animated FROM guild_emojis WHERE guild_id=? ORDER BY name LIMIT ?", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 2, max);
+		while (sqlite3_step(st) == SQLITE_ROW && n < max) {
+			copy_col(st, 0, out[n].id, sizeof(out[n].id));
+			copy_col(st, 1, out[n].guild_id, sizeof(out[n].guild_id));
+			copy_col(st, 2, out[n].name, sizeof(out[n].name));
+			out[n].animated = sqlite3_column_int(st, 3);
+			n++;
+		}
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return n;
+}
+
+int store_get_all_emojis(struct ztd_emoji *out, int max) {
+	int n = 0;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return 0; }
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "SELECT id,guild_id,name,animated FROM guild_emojis ORDER BY name LIMIT ?", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_int(st, 1, max);
+		while (sqlite3_step(st) == SQLITE_ROW && n < max) {
+			copy_col(st, 0, out[n].id, sizeof(out[n].id));
+			copy_col(st, 1, out[n].guild_id, sizeof(out[n].guild_id));
+			copy_col(st, 2, out[n].name, sizeof(out[n].name));
+			out[n].animated = sqlite3_column_int(st, 3);
+			n++;
+		}
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return n;
+}
+
+void store_upsert_sticker(const struct ztd_sticker *s) {
+	if (!s || !s->id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "INSERT OR REPLACE INTO stickers(id,guild_id,name,description,format_type) VALUES(?,?,?,?,?)", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(st, 1, s->id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 2, s->guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 3, s->name, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 4, s->description, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 5, s->format_type ? s->format_type : 1);
+		sqlite3_step(st);
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+void store_clear_guild_stickers(const char *guild_id) {
+	if (!guild_id || !guild_id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "DELETE FROM stickers WHERE guild_id=?", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(st);
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+int store_get_stickers(const char *guild_id, struct ztd_sticker *out, int max) {
+	int n = 0;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return 0; }
+	sqlite3_stmt *st = NULL;
+	const char *sql = (guild_id && guild_id[0])
+		? "SELECT id,guild_id,name,description,format_type FROM stickers WHERE guild_id=? OR guild_id='' ORDER BY (CASE WHEN guild_id=? THEN 0 ELSE 1 END), name LIMIT ?"
+		: "SELECT id,guild_id,name,description,format_type FROM stickers ORDER BY name LIMIT ?";
+	if (sqlite3_prepare_v2(g_db, sql, -1, &st, NULL) == SQLITE_OK) {
+		if (guild_id && guild_id[0]) {
+			sqlite3_bind_text(st, 1, guild_id, -1, SQLITE_TRANSIENT);
+			sqlite3_bind_text(st, 2, guild_id, -1, SQLITE_TRANSIENT);
+			sqlite3_bind_int(st, 3, max);
+		} else {
+			sqlite3_bind_int(st, 1, max);
+		}
+		while (sqlite3_step(st) == SQLITE_ROW && n < max) {
+			copy_col(st, 0, out[n].id, sizeof(out[n].id));
+			copy_col(st, 1, out[n].guild_id, sizeof(out[n].guild_id));
+			copy_col(st, 2, out[n].name, sizeof(out[n].name));
+			copy_col(st, 3, out[n].description, sizeof(out[n].description));
+			out[n].format_type = sqlite3_column_int(st, 4);
+			n++;
+		}
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return n;
+}
+
+void store_recent_emoji_bump(const char *key, const char *display, const char *emoji_id, int animated) {
+	if (!key || !key[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "INSERT OR REPLACE INTO recent_emojis(emoji_key,display,emoji_id,animated,last_used) VALUES(?,?,?,?,?)", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 2, display ? display : "", -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 3, emoji_id ? emoji_id : "", -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int(st, 4, animated);
+		sqlite3_bind_int64(st, 5, (int64_t)platform_now_ms());
+		sqlite3_step(st);
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+int store_get_recent_emojis(struct ztd_recent_emoji *out, int max) {
+	int n = 0;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return 0; }
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "SELECT emoji_key,display,emoji_id,animated,last_used FROM recent_emojis ORDER BY last_used DESC LIMIT ?", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_int(st, 1, max);
+		while (sqlite3_step(st) == SQLITE_ROW && n < max) {
+			copy_col(st, 0, out[n].key, sizeof(out[n].key));
+			copy_col(st, 1, out[n].display, sizeof(out[n].display));
+			copy_col(st, 2, out[n].emoji_id, sizeof(out[n].emoji_id));
+			out[n].animated = sqlite3_column_int(st, 3);
+			out[n].last_used = sqlite3_column_int64(st, 4);
+			n++;
+		}
+		sqlite3_finalize(st);
+	}
+	pthread_mutex_unlock(&g_db_lock);
+	return n;
+}
+
+static bool reaction_matches(json_object *ro, const char *name, const char *id) {
+	json_object *em = NULL;
+	if (!json_object_object_get_ex(ro, "emoji", &em)) return false;
+	const char *rn = sjstr(em, "name");
+	const char *rid = sjstr(em, "id");
+	if (id && id[0]) return strcmp(rid, id) == 0;
+	return !rid[0] && strcmp(rn, name ? name : "") == 0;
+}
+
+static json_object *load_reactions_locked(const char *msg_id) {
+	sqlite3_stmt *st = NULL;
+	char buf[2048] = "";
+	if (sqlite3_prepare_v2(g_db, "SELECT reactions_json FROM messages WHERE id=?", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(st, 1, msg_id, -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(st) == SQLITE_ROW) copy_col(st, 0, buf, sizeof(buf));
+		sqlite3_finalize(st);
+	}
+	if (!buf[0]) return json_object_new_array();
+	json_object *arr = json_tokener_parse(buf);
+	if (!arr || !json_object_is_type(arr, json_type_array)) {
+		if (arr) json_object_put(arr);
+		return json_object_new_array();
+	}
+	return arr;
+}
+
+static void save_reactions_locked(const char *msg_id, json_object *arr) {
+	const char *s = (arr && json_object_array_length(arr) > 0)
+		? json_object_to_json_string_ext(arr, JSON_C_TO_STRING_PLAIN) : "";
+	sqlite3_stmt *st = NULL;
+	if (sqlite3_prepare_v2(g_db, "UPDATE messages SET reactions_json=? WHERE id=?", -1, &st, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(st, 1, s, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(st, 2, msg_id, -1, SQLITE_TRANSIENT);
+		sqlite3_step(st);
+		sqlite3_finalize(st);
+		g_rev++;
+	}
+}
+
+void store_reaction_add(const char *channel_id, const char *msg_id, const char *emoji_name, const char *emoji_id, int animated, bool burst, bool is_me) {
+	(void)channel_id;
+	if (!msg_id || !msg_id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
+	json_object *arr = load_reactions_locked(msg_id);
+	int len = (int)json_object_array_length(arr);
+	json_object *found = NULL;
+	for (int i = 0; i < len; i++) {
+		json_object *o = json_object_array_get_idx(arr, i);
+		if (reaction_matches(o, emoji_name, emoji_id)) { found = o; break; }
+	}
+	if (!found) {
+		found = json_object_new_object();
+		json_object *em = json_object_new_object();
+		json_object_object_add(em, "name", json_object_new_string(emoji_name ? emoji_name : ""));
+		if (emoji_id && emoji_id[0]) json_object_object_add(em, "id", json_object_new_string(emoji_id));
+		if (animated) json_object_object_add(em, "animated", json_object_new_boolean(1));
+		json_object_object_add(found, "emoji", em);
+		json_object_object_add(found, "count", json_object_new_int(0));
+		json_object_object_add(found, "me", json_object_new_boolean(0));
+		json_object_object_add(found, "me_burst", json_object_new_boolean(0));
+		json_object *cd = json_object_new_object();
+		json_object_object_add(cd, "normal", json_object_new_int(0));
+		json_object_object_add(cd, "burst", json_object_new_int(0));
+		json_object_object_add(found, "count_details", cd);
+		json_object_array_add(arr, found);
+	}
+	json_object *v = NULL;
+	int cnt = json_object_object_get_ex(found, "count", &v) ? json_object_get_int(v) : 0;
+	json_object_object_add(found, "count", json_object_new_int(cnt + 1));
+	json_object *cd = NULL;
+	if (!json_object_object_get_ex(found, "count_details", &cd)) {
+		cd = json_object_new_object();
+		json_object_object_add(found, "count_details", cd);
+	}
+	const char *dk = burst ? "burst" : "normal";
+	int dc = json_object_object_get_ex(cd, dk, &v) ? json_object_get_int(v) : 0;
+	json_object_object_add(cd, dk, json_object_new_int(dc + 1));
+	if (is_me) json_object_object_add(found, burst ? "me_burst" : "me", json_object_new_boolean(1));
+	save_reactions_locked(msg_id, arr);
+	json_object_put(arr);
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+void store_reaction_remove(const char *channel_id, const char *msg_id, const char *emoji_name, const char *emoji_id, bool burst, bool is_me) {
+	(void)channel_id;
+	if (!msg_id || !msg_id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
+	json_object *arr = load_reactions_locked(msg_id);
+	json_object *out = json_object_new_array();
+	int len = (int)json_object_array_length(arr);
+	for (int i = 0; i < len; i++) {
+		json_object *o = json_object_array_get_idx(arr, i);
+		if (reaction_matches(o, emoji_name, emoji_id)) {
+			json_object *v = NULL;
+			int cnt = json_object_object_get_ex(o, "count", &v) ? json_object_get_int(v) : 0;
+			cnt--;
+			if (cnt <= 0) continue;
+			json_object_object_add(o, "count", json_object_new_int(cnt));
+			json_object *cd = NULL;
+			if (json_object_object_get_ex(o, "count_details", &cd)) {
+				const char *dk = burst ? "burst" : "normal";
+				int dc = json_object_object_get_ex(cd, dk, &v) ? json_object_get_int(v) : 0;
+				if (dc > 0) dc--;
+				json_object_object_add(cd, dk, json_object_new_int(dc));
+			}
+			if (is_me) json_object_object_add(o, burst ? "me_burst" : "me", json_object_new_boolean(0));
+		}
+		json_object_array_add(out, json_object_get(o));
+	}
+	save_reactions_locked(msg_id, out);
+	json_object_put(out);
+	json_object_put(arr);
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+void store_reaction_remove_all(const char *channel_id, const char *msg_id) {
+	(void)channel_id;
+	if (!msg_id || !msg_id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	if (g_db) {
+		sqlite3_stmt *st = NULL;
+		if (sqlite3_prepare_v2(g_db, "UPDATE messages SET reactions_json='' WHERE id=?", -1, &st, NULL) == SQLITE_OK) {
+			sqlite3_bind_text(st, 1, msg_id, -1, SQLITE_TRANSIENT);
+			sqlite3_step(st);
+			sqlite3_finalize(st);
+			g_rev++;
+		}
+	}
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+void store_reaction_remove_emoji(const char *channel_id, const char *msg_id, const char *emoji_name, const char *emoji_id) {
+	(void)channel_id;
+	if (!msg_id || !msg_id[0]) return;
+	pthread_mutex_lock(&g_db_lock);
+	if (!g_db) { pthread_mutex_unlock(&g_db_lock); return; }
+	json_object *arr = load_reactions_locked(msg_id);
+	json_object *out = json_object_new_array();
+	int len = (int)json_object_array_length(arr);
+	for (int i = 0; i < len; i++) {
+		json_object *o = json_object_array_get_idx(arr, i);
+		if (reaction_matches(o, emoji_name, emoji_id)) continue;
+		json_object_array_add(out, json_object_get(o));
+	}
+	save_reactions_locked(msg_id, out);
+	json_object_put(out);
+	json_object_put(arr);
+	pthread_mutex_unlock(&g_db_lock);
+}
+
+int64_t store_upload_limit_bytes(void) {
+	struct ztd_config cfg = config_snapshot();
+	if (cfg.premium_type == 2) return 500LL * 1024LL * 1024LL;
+	if (cfg.premium_type == 1) return 50LL * 1024LL * 1024LL;
+	return 20LL * 1024LL * 1024LL;
 }

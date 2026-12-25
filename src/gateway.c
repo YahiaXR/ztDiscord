@@ -1,5 +1,6 @@
 #include "ztdiscord.h"
 
+#include <malloc.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -86,6 +87,7 @@ static void ingest_ready(json_object *d) {
 		snprintf(cfg.username, sizeof(cfg.username), "%s", jstr(user, "username"));
 		snprintf(cfg.global_name, sizeof(cfg.global_name), "%s", jstr(user, "global_name"));
 		snprintf(cfg.avatar, sizeof(cfg.avatar), "%s", jstr(user, "avatar"));
+		cfg.premium_type = jint(user, "premium_type", cfg.premium_type);
 		struct ztd_user u;
 		memset(&u, 0, sizeof(u));
 		snprintf(u.id, sizeof(u.id), "%s", cfg.user_id);
@@ -132,6 +134,36 @@ static void ingest_ready(json_object *d) {
 					snprintf(c.last_message_id, sizeof(c.last_message_id), "%s", jstr(co, "last_message_id"));
 					c.updated_at = (int64_t)snowflake_to_u64(c.last_message_id);
 					store_upsert_channel(&c);
+				}
+			}
+			json_object *ems = NULL;
+			if (json_object_object_get_ex(go, "emojis", &ems) && json_object_is_type(ems, json_type_array)) {
+				int elen = (int)json_object_array_length(ems);
+				for (int j = 0; j < elen; j++) {
+					json_object *eo = json_object_array_get_idx(ems, j);
+					struct ztd_emoji e;
+					memset(&e, 0, sizeof(e));
+					snprintf(e.id, sizeof(e.id), "%s", jstr(eo, "id"));
+					snprintf(e.guild_id, sizeof(e.guild_id), "%s", g.id);
+					snprintf(e.name, sizeof(e.name), "%s", jstr(eo, "name"));
+					json_object *an = NULL;
+					if (json_object_object_get_ex(eo, "animated", &an)) e.animated = json_object_get_boolean(an) ? 1 : 0;
+					if (e.id[0]) store_upsert_emoji(&e);
+				}
+			}
+			json_object *stks = NULL;
+			if (json_object_object_get_ex(go, "stickers", &stks) && json_object_is_type(stks, json_type_array)) {
+				int slen = (int)json_object_array_length(stks);
+				for (int j = 0; j < slen; j++) {
+					json_object *so = json_object_array_get_idx(stks, j);
+					struct ztd_sticker s;
+					memset(&s, 0, sizeof(s));
+					snprintf(s.id, sizeof(s.id), "%s", jstr(so, "id"));
+					snprintf(s.guild_id, sizeof(s.guild_id), "%s", g.id);
+					snprintf(s.name, sizeof(s.name), "%s", jstr(so, "name"));
+					snprintf(s.description, sizeof(s.description), "%s", jstr(so, "description"));
+					s.format_type = jint(so, "format_type", 1);
+					if (s.id[0]) store_upsert_sticker(&s);
 				}
 			}
 		}
@@ -208,6 +240,7 @@ static void handle_dispatch(const char *t, json_object *d) {
 	if (!t || !d) return;
 	if (strcmp(t, "READY") == 0) {
 		ingest_ready(d);
+		malloc_trim(0);
 		return;
 	}
 	if (strcmp(t, "RESUMED") == 0) {
@@ -239,6 +272,17 @@ static void handle_dispatch(const char *t, json_object *d) {
 			if (json_object_object_get_ex(ref, "author", &ra)) {
 				display_name_pick(jstr(ra, "global_name"), jstr(ra, "username"), m.reply_author, sizeof(m.reply_author));
 			}
+		}
+		m.flags = jint(d, "flags", 0);
+		json_object *tmp = NULL;
+		if (json_object_object_get_ex(d, "attachments", &tmp) && json_object_is_type(tmp, json_type_array) && json_object_array_length(tmp) > 0) {
+			snprintf(m.attachments_json, sizeof(m.attachments_json), "%s", json_object_to_json_string_ext(tmp, JSON_C_TO_STRING_PLAIN));
+		}
+		if (json_object_object_get_ex(d, "sticker_items", &tmp) && json_object_is_type(tmp, json_type_array) && json_object_array_length(tmp) > 0) {
+			snprintf(m.stickers_json, sizeof(m.stickers_json), "%s", json_object_to_json_string_ext(tmp, JSON_C_TO_STRING_PLAIN));
+		}
+		if (json_object_object_get_ex(d, "reactions", &tmp) && json_object_is_type(tmp, json_type_array) && json_object_array_length(tmp) > 0) {
+			snprintf(m.reactions_json, sizeof(m.reactions_json), "%s", json_object_to_json_string_ext(tmp, JSON_C_TO_STRING_PLAIN));
 		}
 		store_upsert_message(&m);
 		struct ztd_config cfg = config_snapshot();
@@ -301,6 +345,81 @@ static void handle_dispatch(const char *t, json_object *d) {
 			if (store_get_user(uid, &u)) display_name_pick(u.global_name, u.username, name, sizeof(name));
 			store_set_typing(cid, uid, name);
 			store_wake_ui();
+		}
+		return;
+	}
+	if (strcmp(t, "MESSAGE_REACTION_ADD") == 0 || strcmp(t, "MESSAGE_REACTION_REMOVE") == 0) {
+		const char *cid = jstr(d, "channel_id");
+		const char *mid = jstr(d, "message_id");
+		const char *uid = jstr(d, "user_id");
+		json_object *em = NULL;
+		const char *en = "", *eid = "";
+		int anim = 0;
+		if (json_object_object_get_ex(d, "emoji", &em)) {
+			en = jstr(em, "name");
+			eid = jstr(em, "id");
+			json_object *an = NULL;
+			if (json_object_object_get_ex(em, "animated", &an)) anim = json_object_get_boolean(an) ? 1 : 0;
+		}
+		json_object *bv = NULL;
+		bool burst = json_object_object_get_ex(d, "burst", &bv) && json_object_get_boolean(bv);
+		struct ztd_config cfg = config_snapshot();
+		bool is_me = (cfg.user_id[0] && strcmp(cfg.user_id, uid) == 0);
+		if (strcmp(t, "MESSAGE_REACTION_ADD") == 0) store_reaction_add(cid, mid, en, eid, anim, burst, is_me);
+		else store_reaction_remove(cid, mid, en, eid, burst, is_me);
+		store_wake_ui();
+		return;
+	}
+	if (strcmp(t, "MESSAGE_REACTION_REMOVE_ALL") == 0) {
+		store_reaction_remove_all(jstr(d, "channel_id"), jstr(d, "message_id"));
+		store_wake_ui();
+		return;
+	}
+	if (strcmp(t, "MESSAGE_REACTION_REMOVE_EMOJI") == 0) {
+		json_object *em = NULL;
+		if (json_object_object_get_ex(d, "emoji", &em)) {
+			store_reaction_remove_emoji(jstr(d, "channel_id"), jstr(d, "message_id"), jstr(em, "name"), jstr(em, "id"));
+			store_wake_ui();
+		}
+		return;
+	}
+	if (strcmp(t, "GUILD_EMOJIS_UPDATE") == 0) {
+		const char *gid = jstr(d, "guild_id");
+		json_object *ems = NULL;
+		if (gid[0] && json_object_object_get_ex(d, "emojis", &ems) && json_object_is_type(ems, json_type_array)) {
+			store_clear_guild_emojis(gid);
+			int len = (int)json_object_array_length(ems);
+			for (int i = 0; i < len; i++) {
+				json_object *eo = json_object_array_get_idx(ems, i);
+				struct ztd_emoji e;
+				memset(&e, 0, sizeof(e));
+				snprintf(e.id, sizeof(e.id), "%s", jstr(eo, "id"));
+				snprintf(e.guild_id, sizeof(e.guild_id), "%s", gid);
+				snprintf(e.name, sizeof(e.name), "%s", jstr(eo, "name"));
+				json_object *an = NULL;
+				if (json_object_object_get_ex(eo, "animated", &an)) e.animated = json_object_get_boolean(an) ? 1 : 0;
+				if (e.id[0]) store_upsert_emoji(&e);
+			}
+		}
+		return;
+	}
+	if (strcmp(t, "GUILD_STICKERS_UPDATE") == 0) {
+		const char *gid = jstr(d, "guild_id");
+		json_object *stks = NULL;
+		if (gid[0] && json_object_object_get_ex(d, "stickers", &stks) && json_object_is_type(stks, json_type_array)) {
+			store_clear_guild_stickers(gid);
+			int len = (int)json_object_array_length(stks);
+			for (int i = 0; i < len; i++) {
+				json_object *so = json_object_array_get_idx(stks, i);
+				struct ztd_sticker s;
+				memset(&s, 0, sizeof(s));
+				snprintf(s.id, sizeof(s.id), "%s", jstr(so, "id"));
+				snprintf(s.guild_id, sizeof(s.guild_id), "%s", gid);
+				snprintf(s.name, sizeof(s.name), "%s", jstr(so, "name"));
+				snprintf(s.description, sizeof(s.description), "%s", jstr(so, "description"));
+				s.format_type = jint(so, "format_type", 1);
+				if (s.id[0]) store_upsert_sticker(&s);
+			}
 		}
 		return;
 	}

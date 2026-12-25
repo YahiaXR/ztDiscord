@@ -66,6 +66,19 @@ void platform_avatar_dir(char *out, size_t n) {
 	platform_ensure_dir(out, 0700);
 }
 
+void platform_media_dir(char *out, size_t n) {
+	char dir[440];
+	platform_cache_dir(dir, sizeof(dir));
+	snprintf(out, n, "%s/media", dir);
+	platform_ensure_dir(out, 0700);
+}
+
+void platform_downloads_dir(char *out, size_t n) {
+	const char *home = getenv("HOME");
+	snprintf(out, n, "%s/Downloads", home && home[0] ? home : "/tmp");
+	platform_ensure_dir(out, 0755);
+}
+
 bool platform_ztos_live_tiles_enabled(void) {
 	const char *env = getenv("ZTOS_LIVE_TILES");
 	if (env && env[0]) return strcmp(env, "0") != 0;

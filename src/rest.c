@@ -269,6 +269,7 @@ bool rest_fetch_me(void) {
 	snprintf(cfg.username, sizeof(cfg.username), "%s", jstr(jr, "username"));
 	snprintf(cfg.global_name, sizeof(cfg.global_name), "%s", jstr(jr, "global_name"));
 	snprintf(cfg.avatar, sizeof(cfg.avatar), "%s", jstr(jr, "avatar"));
+	cfg.premium_type = jint(jr, "premium_type", cfg.premium_type);
 	config_set(&cfg);
 	struct ztd_user u;
 	memset(&u, 0, sizeof(u));
@@ -444,6 +445,17 @@ static void ingest_message_obj(json_object *jm) {
 			display_name_pick(jstr(ra, "global_name"), jstr(ra, "username"), m.reply_author, sizeof(m.reply_author));
 		}
 	}
+	m.flags = jint(jm, "flags", 0);
+	json_object *tmp = NULL;
+	if (json_object_object_get_ex(jm, "attachments", &tmp) && json_object_is_type(tmp, json_type_array) && json_object_array_length(tmp) > 0) {
+		snprintf(m.attachments_json, sizeof(m.attachments_json), "%s", json_object_to_json_string_ext(tmp, JSON_C_TO_STRING_PLAIN));
+	}
+	if (json_object_object_get_ex(jm, "sticker_items", &tmp) && json_object_is_type(tmp, json_type_array) && json_object_array_length(tmp) > 0) {
+		snprintf(m.stickers_json, sizeof(m.stickers_json), "%s", json_object_to_json_string_ext(tmp, JSON_C_TO_STRING_PLAIN));
+	}
+	if (json_object_object_get_ex(jm, "reactions", &tmp) && json_object_is_type(tmp, json_type_array) && json_object_array_length(tmp) > 0) {
+		snprintf(m.reactions_json, sizeof(m.reactions_json), "%s", json_object_to_json_string_ext(tmp, JSON_C_TO_STRING_PLAIN));
+	}
 	store_upsert_message(&m);
 }
 
@@ -543,6 +555,7 @@ static void *bootstrap_thread(void *arg) {
 	rest_fetch_dms();
 	rest_fetch_guilds();
 	rest_fetch_relationships();
+	rest_fetch_sticker_packs();
 	return NULL;
 }
 
@@ -586,3 +599,366 @@ void rest_fetch_messages_async(const char *channel_id) { spawn_job(2, channel_id
 void rest_send_async(const char *channel_id, const char *content, const char *reply_to_id) { spawn_job(3, channel_id, reply_to_id, content); }
 void rest_edit_async(const char *channel_id, const char *msg_id, const char *content) { spawn_job(4, channel_id, msg_id, content); }
 void rest_delete_async(const char *channel_id, const char *msg_id) { spawn_job(5, channel_id, msg_id, NULL); }
+
+void rest_url_encode(const char *src, char *out, size_t out_n) {
+	static const char hex[] = "0123456789ABCDEF";
+	size_t pos = 0;
+	for (const unsigned char *p = (const unsigned char *)(src ? src : ""); *p && pos + 4 < out_n; p++) {
+		if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+		    (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+			out[pos++] = (char)*p;
+		} else {
+			out[pos++] = '%';
+			out[pos++] = hex[*p >> 4];
+			out[pos++] = hex[*p & 0x0F];
+		}
+	}
+	out[pos] = '\0';
+}
+
+bool rest_send_message_ex(const char *channel_id, const char *content, const char *reply_to_id,
+	int flags, const struct ztd_pending_upload *atts, int n_atts, const char *const *sticker_ids, int n_stickers) {
+	if (!channel_id || !channel_id[0]) return false;
+	char path[128], route[96];
+	snprintf(path, sizeof(path), "/channels/%s/messages", channel_id);
+	snprintf(route, sizeof(route), "POST:/channels/%s/messages", channel_id);
+	json_object *obj = json_object_new_object();
+	json_object_object_add(obj, "content", json_object_new_string(content ? content : ""));
+	if (flags) json_object_object_add(obj, "flags", json_object_new_int(flags));
+	if (reply_to_id && reply_to_id[0]) {
+		json_object *ref = json_object_new_object();
+		json_object_object_add(ref, "message_id", json_object_new_string(reply_to_id));
+		json_object_object_add(obj, "message_reference", ref);
+	}
+	if (sticker_ids && n_stickers > 0) {
+		json_object *sa = json_object_new_array();
+		for (int i = 0; i < n_stickers; i++) {
+			if (sticker_ids[i] && sticker_ids[i][0]) json_object_array_add(sa, json_object_new_string(sticker_ids[i]));
+		}
+		json_object_object_add(obj, "sticker_ids", sa);
+	}
+	if (atts && n_atts > 0) {
+		json_object *aa = json_object_new_array();
+		for (int i = 0; i < n_atts; i++) {
+			json_object *ao = json_object_new_object();
+			char idbuf[16];
+			snprintf(idbuf, sizeof(idbuf), "%d", i);
+			json_object_object_add(ao, "id", json_object_new_string(idbuf));
+			json_object_object_add(ao, "filename", json_object_new_string(atts[i].filename));
+			json_object_object_add(ao, "uploaded_filename", json_object_new_string(atts[i].uploaded_filename));
+			if (atts[i].is_voice) {
+				json_object_object_add(ao, "duration_secs", json_object_new_double(atts[i].duration_secs));
+				json_object_object_add(ao, "waveform", json_object_new_string(atts[i].waveform_b64));
+			}
+			json_object_array_add(aa, ao);
+		}
+		json_object_object_add(obj, "attachments", aa);
+	}
+	const char *body = json_object_to_json_string(obj);
+	long code = 0;
+	char *resp = api_request("POST", path, route, body, true, &code);
+	json_object_put(obj);
+	if (!resp) return false;
+	json_object *jr = json_tokener_parse(resp);
+	free(resp);
+	if (jr) {
+		ingest_message_obj(jr);
+		store_channel_touch_message(channel_id, jstr(jr, "id"), 0, false);
+		json_object_put(jr);
+	}
+	store_wake_ui();
+	return true;
+}
+
+bool rest_reaction_toggle(const char *channel_id, const char *msg_id, const struct ztd_reaction *r, bool burst, bool add) {
+	if (!channel_id || !msg_id || !r) return false;
+	char raw[128], enc[384], path[512], route[96];
+	if (r->id[0]) snprintf(raw, sizeof(raw), "%s:%s", r->name, r->id);
+	else snprintf(raw, sizeof(raw), "%s", r->name);
+	rest_url_encode(raw, enc, sizeof(enc));
+	snprintf(path, sizeof(path), "/channels/%s/messages/%s/reactions/%s/@me?location=Message&type=%d",
+		channel_id, msg_id, enc, burst ? 1 : 0);
+	snprintf(route, sizeof(route), "REACT:/channels/%s/messages", channel_id);
+	long code = 0;
+	char *resp = api_request(add ? "PUT" : "DELETE", path, route, NULL, true, &code);
+	if (!resp) return false;
+	free(resp);
+	if (add) store_reaction_add(channel_id, msg_id, r->name, r->id, r->animated, burst, true);
+	else store_reaction_remove(channel_id, msg_id, r->name, r->id, burst, true);
+	store_wake_ui();
+	return true;
+}
+
+int rest_reaction_users(const char *channel_id, const char *msg_id, const char *emoji_enc, bool burst, struct ztd_reaction_user *out, int max) {
+	if (!channel_id || !msg_id || !emoji_enc || !out || max <= 0) return 0;
+	char path[512], route[96];
+	snprintf(path, sizeof(path), "/channels/%s/messages/%s/reactions/%s?limit=50&type=%d",
+		channel_id, msg_id, emoji_enc, burst ? 1 : 0);
+	snprintf(route, sizeof(route), "GET:/channels/%s/reactions", channel_id);
+	long code = 0;
+	char *resp = api_request("GET", path, route, NULL, true, &code);
+	if (!resp) return 0;
+	json_object *arr = json_tokener_parse(resp);
+	free(resp);
+	if (!arr || !json_object_is_type(arr, json_type_array)) { if (arr) json_object_put(arr); return 0; }
+	int len = (int)json_object_array_length(arr);
+	int n = 0;
+	for (int i = 0; i < len && n < max; i++) {
+		json_object *u = json_object_array_get_idx(arr, i);
+		memset(&out[n], 0, sizeof(out[n]));
+		snprintf(out[n].id, sizeof(out[n].id), "%s", jstr(u, "id"));
+		display_name_pick(jstr(u, "global_name"), jstr(u, "username"), out[n].name, sizeof(out[n].name));
+		snprintf(out[n].avatar, sizeof(out[n].avatar), "%s", jstr(u, "avatar"));
+		n++;
+	}
+	json_object_put(arr);
+	return n;
+}
+
+bool rest_fetch_sticker_packs(void) {
+	long code = 0;
+	char *resp = api_request("GET", "/sticker-packs", "GET:/sticker-packs", NULL, true, &code);
+	if (!resp) return false;
+	json_object *jr = json_tokener_parse(resp);
+	free(resp);
+	if (!jr) return false;
+	json_object *packs = NULL;
+	if (json_object_object_get_ex(jr, "sticker_packs", &packs) && json_object_is_type(packs, json_type_array)) {
+		int plen = (int)json_object_array_length(packs);
+		for (int i = 0; i < plen; i++) {
+			json_object *p = json_object_array_get_idx(packs, i);
+			json_object *stks = NULL;
+			if (json_object_object_get_ex(p, "stickers", &stks) && json_object_is_type(stks, json_type_array)) {
+				int slen = (int)json_object_array_length(stks);
+				for (int j = 0; j < slen; j++) {
+					json_object *so = json_object_array_get_idx(stks, j);
+					struct ztd_sticker s;
+					memset(&s, 0, sizeof(s));
+					snprintf(s.id, sizeof(s.id), "%s", jstr(so, "id"));
+					snprintf(s.name, sizeof(s.name), "%s", jstr(so, "name"));
+					snprintf(s.description, sizeof(s.description), "%s", jstr(so, "description"));
+					s.format_type = jint(so, "format_type", 1);
+					if (s.id[0]) store_upsert_sticker(&s);
+				}
+			}
+		}
+	}
+	json_object_put(jr);
+	return true;
+}
+
+static int parse_gif_list(const char *resp, struct ztd_gif_item *out, int max) {
+	json_object *jr = json_tokener_parse(resp);
+	if (!jr) return 0;
+	int n = 0;
+	json_object *arr = NULL;
+	if (json_object_is_type(jr, json_type_array)) arr = jr;
+	else if (!json_object_object_get_ex(jr, "gifs", &arr) &&
+	         !json_object_object_get_ex(jr, "items", &arr) &&
+	         !json_object_object_get_ex(jr, "results", &arr)) {
+		arr = NULL;
+	}
+	if (arr && json_object_is_type(arr, json_type_array)) {
+		int len = (int)json_object_array_length(arr);
+		for (int i = 0; i < len && n < max; i++) {
+			json_object *o = json_object_array_get_idx(arr, i);
+			struct ztd_gif_item *g = &out[n];
+			memset(g, 0, sizeof(*g));
+			snprintf(g->title, sizeof(g->title), "%s", jstr(o, "title"));
+			snprintf(g->url, sizeof(g->url), "%s", jstr(o, "url"));
+			const char *src = jstr(o, "src");
+			const char *gif_src = jstr(o, "gif_src");
+			if (!g->url[0]) snprintf(g->url, sizeof(g->url), "%s", gif_src[0] ? gif_src : src);
+			snprintf(g->preview_url, sizeof(g->preview_url), "%s", src[0] ? src : gif_src);
+			if (!g->preview_url[0]) snprintf(g->preview_url, sizeof(g->preview_url), "%s", g->url);
+			g->width = jint(o, "width", 0);
+			g->height = jint(o, "height", 0);
+			if (g->url[0]) n++;
+		}
+	}
+	json_object *cats = NULL;
+	if (!json_object_is_type(jr, json_type_array) && n < max &&
+	    json_object_object_get_ex(jr, "categories", &cats) && json_object_is_type(cats, json_type_array)) {
+		int clen = (int)json_object_array_length(cats);
+		for (int i = 0; i < clen && n < max; i++) {
+			json_object *o = json_object_array_get_idx(cats, i);
+			struct ztd_gif_item *g = &out[n];
+			memset(g, 0, sizeof(*g));
+			snprintf(g->title, sizeof(g->title), "%s", jstr(o, "name"));
+			const char *src = jstr(o, "src");
+			snprintf(g->url, sizeof(g->url), "%s", src);
+			snprintf(g->preview_url, sizeof(g->preview_url), "%s", src);
+			if (g->url[0]) n++;
+		}
+	}
+	json_object_put(jr);
+	return n;
+}
+
+int rest_fetch_gifs_trending(struct ztd_gif_item *out, int max) {
+	if (!out || max <= 0) return 0;
+	long code = 0;
+	char *resp = api_request("GET", "/gifs/trending?provider=tenor&media_format=gif&locale=en-US", "GET:/gifs/trending", NULL, true, &code);
+	if (!resp) return 0;
+	int n = parse_gif_list(resp, out, max);
+	free(resp);
+	return n;
+}
+
+int rest_fetch_gifs_search(const char *query, struct ztd_gif_item *out, int max) {
+	if (!query || !query[0] || !out || max <= 0) return 0;
+	char enc[256], path[384];
+	rest_url_encode(query, enc, sizeof(enc));
+	snprintf(path, sizeof(path), "/gifs/search?q=%s&provider=tenor&media_format=gif&locale=en-US", enc);
+	long code = 0;
+	char *resp = api_request("GET", path, "GET:/gifs/search", NULL, true, &code);
+	if (!resp) return 0;
+	int n = parse_gif_list(resp, out, max);
+	free(resp);
+	return n;
+}
+
+struct put_ctx {
+	FILE *f;
+	int idx;
+	void (*cb)(int idx, double pct);
+};
+
+static size_t put_read_cb(char *buf, size_t size, size_t nmemb, void *ud) {
+	struct put_ctx *ctx = ud;
+	return fread(buf, size, nmemb, ctx->f);
+}
+
+static int put_xfer_cb(void *ud, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
+	(void)dltotal; (void)dlnow;
+	struct put_ctx *ctx = ud;
+	if (ctx->cb && ultotal > 0) ctx->cb(ctx->idx, (double)ulnow / (double)ultotal);
+	return 0;
+}
+
+bool rest_upload_attachments_and_send(const char *channel_id, const char *content, const char *reply_to_id,
+	int flags, struct ztd_pending_upload *atts, int n_atts, void (*progress_cb)(int idx, double pct)) {
+	if (!channel_id || !channel_id[0] || !atts || n_atts <= 0) return false;
+	json_object *req = json_object_new_object();
+	json_object *files = json_object_new_array();
+	for (int i = 0; i < n_atts; i++) {
+		json_object *fo = json_object_new_object();
+		json_object_object_add(fo, "id", json_object_new_string(atts[i].filename));
+		json_object_object_add(fo, "filename", json_object_new_string(atts[i].filename));
+		json_object_object_add(fo, "file_size", json_object_new_int64(atts[i].size));
+		json_object_object_add(fo, "is_clip", json_object_new_boolean(0));
+		json_object_array_add(files, fo);
+	}
+	json_object_object_add(req, "files", files);
+	char path[128], route[96];
+	snprintf(path, sizeof(path), "/channels/%s/attachments", channel_id);
+	snprintf(route, sizeof(route), "POST:/channels/%s/attachments", channel_id);
+	long code = 0;
+	char *resp = api_request("POST", path, route, json_object_to_json_string(req), true, &code);
+	json_object_put(req);
+	if (!resp) return false;
+
+	json_object *jr = json_tokener_parse(resp);
+	free(resp);
+	if (!jr) return false;
+	json_object *arr = NULL;
+	if (!json_object_object_get_ex(jr, "attachments", &arr) || !json_object_is_type(arr, json_type_array)) {
+		json_object_put(jr);
+		return false;
+	}
+	int alen = (int)json_object_array_length(arr);
+	if (alen < n_atts) { json_object_put(jr); return false; }
+	for (int i = 0; i < n_atts; i++) {
+		json_object *ao = json_object_array_get_idx(arr, i);
+		snprintf(atts[i].upload_url, sizeof(atts[i].upload_url), "%s", jstr(ao, "upload_url"));
+		snprintf(atts[i].uploaded_filename, sizeof(atts[i].uploaded_filename), "%s", jstr(ao, "upload_filename"));
+	}
+	json_object_put(jr);
+
+	for (int i = 0; i < n_atts; i++) {
+		FILE *f = fopen(atts[i].local_path, "rb");
+		if (!f) return false;
+		CURL *c = curl_easy_init();
+		if (!c) { fclose(f); return false; }
+		struct put_ctx ctx = { f, i, progress_cb };
+		struct curl_slist *hdr = NULL;
+		char ct[160];
+		snprintf(ct, sizeof(ct), "Content-Type: %s", atts[i].content_type[0] ? atts[i].content_type : "application/octet-stream");
+		hdr = curl_slist_append(hdr, ct);
+		curl_easy_setopt(c, CURLOPT_URL, atts[i].upload_url);
+		curl_easy_setopt(c, CURLOPT_UPLOAD, 1L);
+		curl_easy_setopt(c, CURLOPT_READFUNCTION, put_read_cb);
+		curl_easy_setopt(c, CURLOPT_READDATA, &ctx);
+		curl_easy_setopt(c, CURLOPT_INFILESIZE_LARGE, (curl_off_t)atts[i].size);
+		curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+		curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+		curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, put_xfer_cb);
+		curl_easy_setopt(c, CURLOPT_XFERINFODATA, &ctx);
+		curl_easy_setopt(c, CURLOPT_TIMEOUT, 180L);
+		CURLcode rc = curl_easy_perform(c);
+		long hcode = 0;
+		curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &hcode);
+		curl_slist_free_all(hdr);
+		curl_easy_cleanup(c);
+		fclose(f);
+		if (rc != CURLE_OK || hcode < 200 || hcode >= 300) return false;
+		if (progress_cb) progress_cb(i, 1.0);
+	}
+	return rest_send_message_ex(channel_id, content, reply_to_id, flags, atts, n_atts, NULL, 0);
+}
+
+struct m2_job {
+	int kind;
+	char ch[32];
+	char mid[32];
+	char val[128];
+	char eid[32];
+	int animated;
+	bool burst;
+	bool add;
+};
+
+static void *m2_job_thread(void *arg) {
+	struct m2_job *j = arg;
+	if (j->kind == 1) {
+		const char *sids[1] = { j->val };
+		rest_send_message_ex(j->ch, "", j->mid, 0, NULL, 0, sids, 1);
+	} else if (j->kind == 2) {
+		struct ztd_reaction r;
+		memset(&r, 0, sizeof(r));
+		snprintf(r.name, sizeof(r.name), "%.63s", j->val);
+		snprintf(r.id, sizeof(r.id), "%s", j->eid);
+		r.animated = j->animated;
+		rest_reaction_toggle(j->ch, j->mid, &r, j->burst, j->add);
+	}
+	free(j);
+	return NULL;
+}
+
+void rest_send_sticker_async(const char *channel_id, const char *sticker_id, const char *reply_to_id) {
+	struct m2_job *j = calloc(1, sizeof(*j));
+	if (!j) return;
+	j->kind = 1;
+	snprintf(j->ch, sizeof(j->ch), "%s", channel_id ? channel_id : "");
+	snprintf(j->mid, sizeof(j->mid), "%s", reply_to_id ? reply_to_id : "");
+	snprintf(j->val, sizeof(j->val), "%s", sticker_id ? sticker_id : "");
+	pthread_t th;
+	if (pthread_create(&th, NULL, m2_job_thread, j) == 0) pthread_detach(th);
+	else free(j);
+}
+
+void rest_reaction_async(const char *channel_id, const char *msg_id, const char *emoji_name, const char *emoji_id, int animated, bool burst, bool add) {
+	struct m2_job *j = calloc(1, sizeof(*j));
+	if (!j) return;
+	j->kind = 2;
+	snprintf(j->ch, sizeof(j->ch), "%s", channel_id ? channel_id : "");
+	snprintf(j->mid, sizeof(j->mid), "%s", msg_id ? msg_id : "");
+	snprintf(j->val, sizeof(j->val), "%s", emoji_name ? emoji_name : "");
+	snprintf(j->eid, sizeof(j->eid), "%s", emoji_id ? emoji_id : "");
+	j->animated = animated;
+	j->burst = burst;
+	j->add = add;
+	pthread_t th;
+	if (pthread_create(&th, NULL, m2_job_thread, j) == 0) pthread_detach(th);
+	else free(j);
+}
